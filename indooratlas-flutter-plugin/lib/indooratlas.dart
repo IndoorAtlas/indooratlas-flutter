@@ -64,9 +64,13 @@ class IALocation extends IACoordinate {
         super(map['latitude'], map['longitude']) {
     if (map.containsKey('region')) {
       this.floorplan = _Region.fromMap(map['region']).floorplan;
+    } else {
+      this.floorplan = null;
     }
     if (map.containsKey('pix_x') && map.containsKey('pix_y')) {
       this.pixel = IAPoint(map['pix_x'], map['pix_y']);
+    } else {
+      this.pixel = null;
     }
   }
 }
@@ -203,19 +207,15 @@ class IAFloorplan {
         topRight = IACoordinate(map['topRight'][1], map['topRight'][0]);
 
   Future<IAPoint> pointFromCoordinate(IACoordinate coord) async {
-    // TODO: native side not implemented
-    throw ('not implemented');
-    final r = await IndoorAtlas._nativeInitialized<List<double>>(
+    final r = await IndoorAtlas._nativeInitialized<List<dynamic>>(
         'pointFromCoordinate', [this.id, coord.latitude, coord.longitude]);
-    return IAPoint(r![0], r[1]);
+    return IAPoint((r![0] as num).toDouble(), (r[1] as num).toDouble());
   }
 
   Future<IACoordinate> coordinateFromPoint(IAPoint point) async {
-    // TODO: native side not implemented
-    throw ('not implemented');
-    final r = await IndoorAtlas._nativeInitialized<List<double>>(
+    final r = await IndoorAtlas._nativeInitialized<List<dynamic>>(
         'coordinateFromPoint', [this.id, point.x, point.y]);
-    return IACoordinate(r![0], r[1]);
+    return IACoordinate((r![0] as num).toDouble(), (r[1] as num).toDouble());
   }
 }
 
@@ -408,10 +408,6 @@ class IndoorAtlas {
 
   static void _debug(String msg) {
     if (debugEnabled) print('IndoorAtlas DEBUG: ${msg}');
-  }
-
-  static void _warning(String msg) {
-    print('IndoorAtlas WARNING: ${msg}');
   }
 
   static void _error(String msg) {
@@ -611,7 +607,7 @@ class IndoorAtlas {
   static void setLocation(IACoordinate coordinate) {
     IALocation pos;
     if (coordinate is IALocation) {
-      pos = coordinate as IALocation;
+      pos = coordinate;
     } else {
       pos = IALocation.fromCoordinate(coordinate, timestamp: DateTime.now());
     }
@@ -674,14 +670,17 @@ class IndoorAtlas {
 // ---- flutter widgets below ----
 
 class _IndoorAtlasListenerState extends State<IndoorAtlasListener> {
-  void _enable(IAListener? old) {
+  // [old] is the listener of the previous widget, [oldEnabled] tells whether it was subscribed
+  void _enable(IAListener? old, bool oldEnabled) {
     if (widget.enabled) {
-      if (old != null) {
+      if (old != null && oldEnabled) {
+        // already subscribed: swap the callbacks without touching the native side
         IndoorAtlas.resubscribe(old, widget.listener);
       } else {
+        // newly enabled: subscribing starts positioning and replays the current state
         IndoorAtlas.subscribe(widget.listener);
       }
-    } else if (old != null) {
+    } else if (old != null && oldEnabled) {
       IndoorAtlas.unsubscribe(old);
     }
   }
@@ -689,13 +688,13 @@ class _IndoorAtlasListenerState extends State<IndoorAtlasListener> {
   @override
   void initState() {
     super.initState();
-    _enable(null);
+    _enable(null, false);
   }
 
   @override
   void didUpdateWidget(IndoorAtlasListener old) {
     super.didUpdateWidget(old);
-    _enable(old.listener);
+    _enable(old.listener, old.enabled);
   }
 
   @override

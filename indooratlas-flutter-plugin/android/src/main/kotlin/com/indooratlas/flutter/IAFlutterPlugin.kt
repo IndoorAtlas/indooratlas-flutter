@@ -1,10 +1,13 @@
 package com.indooratlas.flutter
 
 import androidx.annotation.NonNull
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.PointF
 import android.Manifest
 import android.util.Log
 
@@ -190,17 +193,30 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
   private var _locationRequest = IALocationRequest.create()
   private var _orientationRequest = IAOrientationRequest(1.0, 1.0)
   private var _locationServiceRunning = false
+  // floorplans seen in regions and locations, needed for the coordinate <-> pixel conversions
+  private val _floorPlans = mutableMapOf<String, IAFloorPlan>()
 
   private val PERMISSION_REQUEST_CODE = 444444
 
-  // TODO: Handle BLUETOOTH_SCAN (android 12) somehow
-  //       https://github.com/IndoorAtlas/android-sdk/pull/609
-  private val PERMISSIONS = arrayOf(
-    Manifest.permission.CHANGE_WIFI_STATE,
-    Manifest.permission.ACCESS_WIFI_STATE,
-    Manifest.permission.ACCESS_COARSE_LOCATION,
-    Manifest.permission.ACCESS_FINE_LOCATION,
-    Manifest.permission.INTERNET)
+  // BLUETOOTH_SCAN (Android 12, API 31) and NEARBY_WIFI_DEVICES (Android 13, API 33) are runtime
+  // permissions. The IndoorAtlas SDK uses them for BLE scanning and Wi-Fi RTT ranging when the app
+  // targets those API levels (normal Wi-Fi scanning only needs location). They are in the same
+  // "Nearby devices" permission group, so the user sees one prompt. A denial does not block
+  // positioning, but the SDK then lacks that signal.
+  // https://github.com/IndoorAtlas/android-sdk/pull/609
+  private val PERMISSIONS: Array<String> = buildList {
+    add(Manifest.permission.CHANGE_WIFI_STATE)
+    add(Manifest.permission.ACCESS_WIFI_STATE)
+    add(Manifest.permission.ACCESS_COARSE_LOCATION)
+    add(Manifest.permission.ACCESS_FINE_LOCATION)
+    add(Manifest.permission.INTERNET)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      add(Manifest.permission.BLUETOOTH_SCAN)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      add(Manifest.permission.NEARBY_WIFI_DEVICES)
+    }
+  }.toTypedArray()
 
   override fun onStatusChanged(@NonNull provider: String, status: Int, bundle: Bundle?) {
     var mappedStatus = 0;
@@ -218,11 +234,18 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
     _channel.invokeMethod("onStatusChanged", listOf(mappedStatus))
   }
 
+  private fun rememberFloorPlans(region: IARegion?) {
+    region?.floorPlan?.let { _floorPlans[it.id] = it }
+    region?.venue?.floorPlans?.forEach { _floorPlans[it.id] = it }
+  }
+
   override fun onLocationChanged(@NonNull location: IALocation) {
+    rememberFloorPlans(location.region)
     _channel.invokeMethod("onLocationChanged", listOf(IALocation2Map(location)))
   }
 
   override fun onEnterRegion(@NonNull region: IARegion) {
+    rememberFloorPlans(region)
     _channel.invokeMethod("onEnterRegion", listOf(IARegion2Map(region)))
   }
 
@@ -247,12 +270,15 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
   }
 
   override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray): Boolean {
-    if (requestCode != PERMISSION_REQUEST_CODE) {
-      _channel.invokeMethod("onPermissionsGranted", listOf(false))
-      return false;
-    }
-    // TODO: actually check the permissions
-    _channel.invokeMethod("onPermissionsGranted", listOf(true))
+    // results of other plugins' or the app's own permission requests are not ours to report
+    if (requestCode != PERMISSION_REQUEST_CODE) return false
+    // Positioning needs fine location. The other permissions (BLUETOOTH_SCAN, NEARBY_WIFI_DEVICES)
+    // only add BLE/Wi-Fi RTT signals, so a denial must not block positioning.
+    // An empty result means that the request was interrupted/cancelled.
+    val index = permissions.indexOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    val granted = index >= 0 && index < grantResults.size &&
+      grantResults[index] == PackageManager.PERMISSION_GRANTED
+    _channel.invokeMethod("onPermissionsGranted", listOf(granted))
     return true
   }
 
@@ -296,6 +322,32 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
     // FIXME: store the traceid somewhere else and return that?
     //        (we aren't calling this on main thread here maybe)
     return _locationManager?.getExtraInfo()?.traceId ?: ""
+  }
+
+  fun setLocation(lat: Double?, lon: Double?, floor: Int?, accuracy: Double?) {
+    _handler.post {
+      val location = IALocation.Builder()
+        .withLatitude(lat!!)
+        .withLongitude(lon!!)
+        .withFloorLevel(floor!!)
+        .withAccuracy(accuracy!!.toFloat())
+        .build()
+      _locationManager?.setLocation(location)
+    }
+  }
+
+  private fun floorPlan(id: String): IAFloorPlan {
+    return _floorPlans[id] ?: throw IllegalArgumentException("unknown floorplan: $id")
+  }
+
+  fun pointFromCoordinate(id: String, lat: Double?, lon: Double?): List<Double> {
+    val point = floorPlan(id).coordinateToPoint(IALatLng(lat!!, lon!!))
+    return listOf(point.x.toDouble(), point.y.toDouble())
+  }
+
+  fun coordinateFromPoint(id: String, x: Double?, y: Double?): List<Double> {
+    val coordinate = floorPlan(id).pointToCoordinate(PointF(x!!.toFloat(), y!!.toFloat()))
+    return listOf(coordinate.latitude, coordinate.longitude)
   }
 
   fun lockIndoors(locked: Boolean?) {

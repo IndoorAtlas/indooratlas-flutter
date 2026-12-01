@@ -2,10 +2,12 @@ name: indooratlas
 description: Develop Flutter applications powered with the IndoorAtlas indoor positioning technology.
 version: 0.0.1
 homepage: https://indooratlas.com/
+# not publishable to pub.dev while it depends on the indooratlas_flutter git workaround below
+publish_to: none
 
 environment:
-  sdk: ">=2.12.0 <3.0.0"
-  flutter: ">=1.20.0"
+  sdk: ">=3.13.0 <4.0.0"
+  flutter: ">=3.47.0"
 
 dependencies:
   flutter:
