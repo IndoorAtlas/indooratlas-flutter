@@ -7,7 +7,9 @@ let jsonEncoder = JSONEncoder()
 private func IAPOI2Map(poi: IAPOI) -> [String: Any] {
     var properties: [String:Any] = [
         "name": poi.name ?? "",
-        "floor": poi.floor.level
+        "floor": poi.floor.level,
+        // the Dart side expects a non-null payload string, like on Android
+        "payload": "{}"
     ]
     
     if let payload = poi.payload {
@@ -31,6 +33,8 @@ private func IAGeofence2Map(geofence: IAGeofence) -> [String:Any] {
     var properties: [String:Any] = [
         "name": geofence.name ?? "",
         "floor": geofence.floor?.level ?? 0,
+        // the Dart side expects a non-null payload string, like on Android
+        "payload": "{}"
     ]
     
     if let payload = geofence.payload {
@@ -74,7 +78,7 @@ private func IAFloorplan2Map(floorplan: IAFloorPlan) -> [String: Any] {
         "bottomRight": [floorplan.bottomRight.longitude, floorplan.bottomRight.latitude],
         "center": [floorplan.center.longitude, floorplan.center.latitude],
         "topLeft": [floorplan.topLeft.longitude, floorplan.topLeft.latitude],
-        "topRight": [floorplan.topRight.longitude, floorplan.topRight.longitude]
+        "topRight": [floorplan.topRight.longitude, floorplan.topRight.latitude]
     ]
 }
 
@@ -188,6 +192,8 @@ private func IARoute2Map(route: IARoute) -> [String:Any] {
 public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDelegate {
     private var _locationManager = IALocationManager.sharedInstance()
     private var _locationServiceRunning = false
+    // floorplans seen in regions and locations, needed for the coordinate <-> pixel conversions
+    private var _floorPlans = [String: IAFloorPlan]()
     private static var CHANNEL:FlutterMethodChannel? = nil
     
     public static func register(with registrar: FlutterPluginRegistrar) {
@@ -206,6 +212,20 @@ public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDel
             initialize(pluginVersion: args?.first as! String, apiKey: args?[1] as! String, endpoint: args?[2] as! String)
         case "getTraceId":
             ret = getTraceId()
+        case "setLocation":
+            setLocation(lat: args?.first as! Double, lon: args?[1] as! Double, floor: args?[2] as! Int, accuracy: args?[3] as! Double)
+        case "pointFromCoordinate":
+            guard let point = pointFromCoordinate(id: args?.first as! String, lat: args?[1] as! Double, lon: args?[2] as! Double) else {
+                result(FlutterError(code: "UNKNOWN_FLOORPLAN", message: "unknown floorplan: \(args?.first as! String)", details: nil))
+                return
+            }
+            ret = point
+        case "coordinateFromPoint":
+            guard let coord = coordinateFromPoint(id: args?.first as! String, x: args?[1] as! Double, y: args?[2] as! Double) else {
+                result(FlutterError(code: "UNKNOWN_FLOORPLAN", message: "unknown floorplan: \(args?.first as! String)", details: nil))
+                return
+            }
+            ret = coord
         case "lockIndoors":
             lockIndoors(locked: args?.first as! Bool)
         case "lockFloor":
@@ -251,6 +271,39 @@ public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDel
         return _locationManager.extraInfo?[kIATraceId] as? String
     }
     
+    func setLocation(lat: Double, lon: Double, floor: Int, accuracy: Double) {
+        let clLocation = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+            altitude: 0,
+            horizontalAccuracy: accuracy,
+            verticalAccuracy: -1,
+            timestamp: Date())
+        _locationManager.location = IALocation(clLocation: clLocation, andFloor: IAFloor(level: floor))
+    }
+
+    private func rememberFloorPlans(_ region: IARegion?) {
+        if let fp = region?.floorplan, let id = fp.floorPlanId {
+            _floorPlans[id] = fp
+        }
+        for case let fp as IAFloorPlan in region?.venue?.floorplans ?? [] {
+            if let id = fp.floorPlanId {
+                _floorPlans[id] = fp
+            }
+        }
+    }
+
+    func pointFromCoordinate(id: String, lat: Double, lon: Double) -> [Double]? {
+        guard let fp = _floorPlans[id] else { return nil }
+        let point = fp.coordinate(toPoint: CLLocationCoordinate2D(latitude: lat, longitude: lon))
+        return [Double(point.x), Double(point.y)]
+    }
+
+    func coordinateFromPoint(id: String, x: Double, y: Double) -> [Double]? {
+        guard let fp = _floorPlans[id] else { return nil }
+        let coord = fp.point(toCoordinate: CGPoint(x: x, y: y))
+        return [coord.latitude, coord.longitude]
+    }
+
     func lockIndoors(locked: Bool) {
         _locationManager.lockIndoors(locked)
     }
@@ -342,13 +395,16 @@ public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDel
     }
     
     public func indoorLocationManager(_ manager: IALocationManager, didUpdateLocations locations: [Any]) {
-        let locs = (locations as! [IALocation]).map { loc in
+        let iaLocations = locations as! [IALocation]
+        iaLocations.forEach { rememberFloorPlans($0.region) }
+        let locs = iaLocations.map { loc in
             return IALocation2Map(location: loc)
         }
         SwiftIAFlutterPlugin.CHANNEL?.invokeMethod("onLocationChanged", arguments: locs)
     }
     
     public func indoorLocationManager(_ manager: IALocationManager, didEnter region: IARegion) {
+        rememberFloorPlans(region)
         SwiftIAFlutterPlugin.CHANNEL?.invokeMethod("onEnterRegion", arguments: [IARegion2Map(region:region)])
     }
     

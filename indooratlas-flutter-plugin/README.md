@@ -27,6 +27,11 @@ When your app targets API 31 / 33 or higher, the IndoorAtlas SDK uses BLE scanni
 (`BLUETOOTH_SCAN`) and Wi-Fi RTT (`NEARBY_WIFI_DEVICES`) only if these are granted; normal Wi-Fi
 scanning needs only location. The plugin requests them at runtime. See `example/` for a working app.
 
+On iOS the minimum version is 15.0 (the Flutter 3.47 default). Add these usage descriptions to your
+`ios/Runner/Info.plist`: `NSLocationWhenInUseUsageDescription`, `NSLocationAlwaysAndWhenInUseUsageDescription`,
+`NSLocationAlwaysUsageDescription`, `NSBluetoothAlwaysUsageDescription`, `NSBluetoothPeripheralUsageDescription`
+and `NSMotionUsageDescription`. The IndoorAtlas SDK warns about missing keys and positioning may be degraded.
+
 This project is a starting point for a Flutter
 [plug-in package](https://flutter.dev/developing-packages/),
 a specialized package that includes platform-specific implementation code for

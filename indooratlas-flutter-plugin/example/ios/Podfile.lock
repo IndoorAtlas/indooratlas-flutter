@@ -1,0 +1,29 @@
+PODS:
+  - Flutter (1.0.0)
+  - IndoorAtlas (3.8.1)
+  - indooratlas_flutter (0.0.1):
+    - Flutter
+    - IndoorAtlas (= 3.8.1)
+
+DEPENDENCIES:
+  - Flutter (from `Flutter`)
+  - indooratlas_flutter (from `.symlinks/plugins/indooratlas_flutter/ios`)
+
+SPEC REPOS:
+  trunk:
+    - IndoorAtlas
+
+EXTERNAL SOURCES:
+  Flutter:
+    :path: Flutter
+  indooratlas_flutter:
+    :path: ".symlinks/plugins/indooratlas_flutter/ios"
+
+SPEC CHECKSUMS:
+  Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
+  IndoorAtlas: 39c23979c7de59a90db0b6a68c6876499ba0add2
+  indooratlas_flutter: 04bb8bf6112b4c0f583f19e1b9395cc12cd30e51
+
+PODFILE CHECKSUM: 57c8aed26fba39d3ec9424816221f294a07c58eb
+
+COCOAPODS: 1.16.2
