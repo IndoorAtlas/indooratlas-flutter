@@ -72,7 +72,7 @@ packages:
     description:
       path: "indooratlas-flutter-plugin/ios"
       ref: develop
-      resolved-ref: bfd4b0a1d0ec62aaae8c78aee8de08b81e7c846b
+      resolved-ref: "7dff1e49ab5b86c84dff9637be55714f8580ae59"
       url: "https://github.com/IndoorAtlas/indooratlas-flutter.git"
     source: git
     version: "0.0.0"
