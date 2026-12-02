@@ -32,10 +32,13 @@ private func IAPOI2Map(poi: IAPOI) -> [String: Any] {
 private func IAGeofence2Map(geofence: IAGeofence) -> [String:Any] {
     var properties: [String:Any] = [
         "name": geofence.name ?? "",
-        "floor": geofence.floor?.level ?? 0,
-        // the Dart side expects a non-null payload string, like on Android
-        "payload": "{}"
+        // '' when there is no payload, like on Android
+        "payload": ""
     ]
+    // a geofence without a floor applies to every floor
+    if let floor = geofence.floor {
+        properties["floor"] = floor.level
+    }
     
     if let payload = geofence.payload {
         if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: .fragmentsAllowed) {
@@ -43,11 +46,10 @@ private func IAGeofence2Map(geofence: IAGeofence) -> [String:Any] {
         }
     }
 
-    // lat, lon -> lon, lat
-    var points = [Double]()
-    for i in stride(from: 0, to: geofence.points.count, by: 2) {
-       points.append(geofence.points[i + 1] as! Double);
-       points.append(geofence.points[i + 0] as! Double);
+    // the SDK points are [lat, lon, lat, lon, ...], GeoJSON positions are [lon, lat]
+    var ring = [[Double]]()
+    for i in stride(from: 0, to: geofence.points.count - 1, by: 2) {
+        ring.append([geofence.points[i + 1].doubleValue, geofence.points[i].doubleValue])
     }
 
     return [
@@ -56,8 +58,69 @@ private func IAGeofence2Map(geofence: IAGeofence) -> [String:Any] {
         "properties": properties,
         "geometry": [
             "type": "Polygon",
-            "coordinates": [[points]]
+            "coordinates": [ring]
         ]
+    ]
+}
+
+private struct InvalidArgument: Error {
+    let message: String
+}
+
+// Builds a geofence from the map that IAGeofence.toMap() sends from dart
+private func IAGeofenceFromMap(_ map: [String: Any]) throws -> IAPolygonGeofence {
+    guard let id = map["id"] as? String, !id.isEmpty else {
+        throw InvalidArgument(message: "geofence id must not be empty")
+    }
+    guard let coordinates = map["coordinates"] as? [Any] else {
+        throw InvalidArgument(message: "geofence \(id) has no coordinates")
+    }
+    var points = [[Double]]()  // [lat, lon]
+    for c in coordinates {
+        guard let p = c as? [Any], p.count >= 2,
+              let lat = (p[0] as? NSNumber)?.doubleValue,
+              let lon = (p[1] as? NSNumber)?.doubleValue else {
+            throw InvalidArgument(message: "geofence \(id) has an invalid coordinate")
+        }
+        points.append([lat, lon])
+    }
+    // the SDK takes unique edges, so drop a closing vertex that repeats the first one
+    if points.count > 1 && points.first == points.last {
+        points.removeLast()
+    }
+    guard points.count >= 3 else {
+        throw InvalidArgument(message: "geofence \(id) needs at least 3 coordinates")
+    }
+    // The SDK needs the edges in clockwise order. The shoelace sum with x = lon, y = lat is
+    // positive for a counter-clockwise polygon, so reverse it then.
+    var area = 0.0
+    for i in 0..<points.count {
+        let a = points[i]
+        let b = points[(i + 1) % points.count]
+        area += a[1] * b[0] - b[1] * a[0]
+    }
+    if area > 0 {
+        points.reverse()
+    }
+    let floor = (map["floor"] as? NSNumber).map { IAFloor(level: $0.intValue) }
+    let geofence = IAPolygonGeofence(
+        identifier: id,
+        andFloor: floor,
+        edges: points.flatMap { $0 }.map { NSNumber(value: $0) })
+    geofence.name = map["name"] as? String
+    if let text = map["payload"] as? String, !text.isEmpty {
+        guard let payload = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
+            throw InvalidArgument(message: "the payload of geofence \(id) must be a JSON object")
+        }
+        geofence.payload = payload
+    }
+    return geofence
+}
+
+private func IAGeofenceEvent2Map(type: String, geofence: IAGeofence) -> [String: Any] {
+    return [
+        "type": type,
+        "geofences": [IAGeofence2Map(geofence: geofence)]
     ]
 }
 
@@ -194,6 +257,10 @@ public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDel
     private var _locationServiceRunning = false
     // floorplans seen in regions and locations, needed for the coordinate <-> pixel conversions
     private var _floorPlans = [String: IAFloorPlan]()
+    // geofences added from the app, and whether the geofences defined in the CMS are reported.
+    // The SDK monitors the CMS geofences automatically, so their events are filtered here.
+    private var _geofences = [String: IAPolygonGeofence]()
+    private var _cloudGeofences = false
     private static var CHANNEL:FlutterMethodChannel? = nil
     
     public static func register(with registrar: FlutterPluginRegistrar) {
@@ -226,6 +293,20 @@ public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDel
                 return
             }
             ret = coord
+        case "setCloudGeofences":
+            _cloudGeofences = (args?.first as? Bool) ?? false
+        case "addGeofences":
+            do {
+                try addGeofences(args?.first as? [Any] ?? [])
+            } catch let error as InvalidArgument {
+                result(FlutterError(code: "InvalidArgument", message: error.message, details: nil))
+                return
+            } catch {
+                result(FlutterError(code: "Error", message: "\(error)", details: nil))
+                return
+            }
+        case "removeGeofences":
+            removeGeofences(args?.first as? [String] ?? [])
         case "lockIndoors":
             lockIndoors(locked: args?.first as! Bool)
         case "lockFloor":
@@ -265,6 +346,31 @@ public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDel
         // setApiKey must be called last
         _locationManager.setApiKey(apiKey, andSecret: "not-used-in-the-flutter-plugin")
         _locationServiceRunning = false
+        // keep the geofences of the app over a new api key (monitoring the same id replaces it)
+        _geofences.values.forEach { _locationManager.startMonitoring(for: $0) }
+    }
+
+    // Adds the geofences, or replaces the ones that have the same id
+    func addGeofences(_ geofences: [Any]) throws {
+        // build them all first so that invalid input does not add any
+        let added = try geofences.map { g -> IAPolygonGeofence in
+            guard let map = g as? [String: Any] else {
+                throw InvalidArgument(message: "invalid geofence")
+            }
+            return try IAGeofenceFromMap(map)
+        }
+        for geofence in added {
+            _geofences[geofence.identifier] = geofence
+            _locationManager.startMonitoring(for: geofence)
+        }
+    }
+
+    func removeGeofences(_ ids: [String]) {
+        for id in ids {
+            if let geofence = _geofences.removeValue(forKey: id) {
+                _locationManager.stopMonitoring(for: geofence)
+            }
+        }
     }
     
     func getTraceId() -> String? {
@@ -403,12 +509,27 @@ public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDel
         SwiftIAFlutterPlugin.CHANNEL?.invokeMethod("onLocationChanged", arguments: locs)
     }
     
+    // Geofence events come as regions. Sends them to dart as geofence events, returns false when
+    // the region is not a geofence. POIs are geofences in the SDK but not geofence events here.
+    private func sendGeofenceEvent(_ region: IARegion, type: String) -> Bool {
+        guard let geofence = region as? IAGeofence, !(region is IAPOI) else {
+            return false
+        }
+        if geofence.isCloudGeofence && !_cloudGeofences {
+            return true
+        }
+        SwiftIAFlutterPlugin.CHANNEL?.invokeMethod("onGeofencesTriggered", arguments: [IAGeofenceEvent2Map(type: type, geofence: geofence)])
+        return true
+    }
+
     public func indoorLocationManager(_ manager: IALocationManager, didEnter region: IARegion) {
+        if sendGeofenceEvent(region, type: "enter") { return }
         rememberFloorPlans(region)
         SwiftIAFlutterPlugin.CHANNEL?.invokeMethod("onEnterRegion", arguments: [IARegion2Map(region:region)])
     }
     
     public func indoorLocationManager(_ manager: IALocationManager, didExitRegion region: IARegion) {
+        if sendGeofenceEvent(region, type: "exit") { return }
         SwiftIAFlutterPlugin.CHANNEL?.invokeMethod("onExitRegion", arguments: [IARegion2Map(region:region)])
     }
     

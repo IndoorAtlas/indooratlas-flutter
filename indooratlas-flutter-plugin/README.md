@@ -36,7 +36,7 @@ and `NSMotionUsageDescription`. The IndoorAtlas SDK warns about missing keys and
 
 Geofence enter/exit events are delivered as an `IAGeofenceEvent` (the transition and the
 geofences) to `IAListener.onGeofence`, or to the `onGeofence` callback of `IndoorAtlasListener`.
-There are two sources of geofences. Currently they are supported on Android only.
+There are two sources of geofences, on Android and iOS.
 
 - The geofences defined in the IndoorAtlas CMS: set `cloudGeofences: true` in `IAConfiguration`
   (off by default).
