@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
@@ -11,15 +12,30 @@ void main() {
   const apiKey = '00000000-0000-0000-0000-000000000000';
 
   final calls = <String>[];
+  // the arguments of the last call of each method
+  final arguments = <String, Object?>{};
+  // set to make the reply of addGeofences wait, or removeGeofences fail
+  Completer<Object?>? addReply;
+  var removeFails = false;
   // responses of the pointFromCoordinate calls, consumed in order
   final pointResponses = <Future<Object?>>[];
 
   setUp(() {
     calls.clear();
+    arguments.clear();
     pointResponses.clear();
+    addReply = null;
+    removeFails = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (MethodCall call) async {
           calls.add(call.method);
+          arguments[call.method] = call.arguments;
+          if (call.method == 'addGeofences' && addReply != null) {
+            return addReply!.future;
+          }
+          if (call.method == 'removeGeofences' && removeFails) {
+            throw PlatformException(code: 'failed');
+          }
           if (call.method == 'pointFromCoordinate') {
             return pointResponses.removeAt(0);
           }
@@ -84,7 +100,7 @@ void main() {
     );
   });
 
-  group('floorplan conversion', () {
+  group('native events', () {
     Map<String, Object?> location(double latitude) => {
       'latitude': latitude,
       'longitude': 24.0,
@@ -123,18 +139,44 @@ void main() {
     };
 
     // delivers an event from the native side to the plugin
-    Future<void> native(WidgetTester tester, Map<String, Object?> loc) async {
+    Future<void> nativeEvent(
+      WidgetTester tester,
+      String method,
+      Map<String, Object?> arg,
+    ) async {
       await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
         channel.name,
-        const StandardMethodCodec().encodeMethodCall(
-          MethodCall('onLocationChanged', [loc]),
-        ),
+        const StandardMethodCodec().encodeMethodCall(MethodCall(method, [arg])),
         (_) {},
       );
       await tester.pump();
     }
 
+    Future<void> native(WidgetTester tester, Map<String, Object?> loc) =>
+        nativeEvent(tester, 'onLocationChanged', loc);
+
+    Map<String, Object?> geoJson(String id, String name) => {
+      'type': 'Feature',
+      'id': id,
+      'properties': {'name': name, 'payload': ''},
+      'geometry': {
+        'type': 'Polygon',
+        'coordinates': [
+          [
+            [24.0, 60.0],
+            [24.01, 60.0],
+            [24.01, 60.01],
+            [24.0, 60.01],
+          ],
+        ],
+      },
+    };
+
     Future<void> start(WidgetTester tester) async {
+      // tall enough to build the buttons at the bottom of the list
+      tester.view.physicalSize = const Size(800, 3000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
       await tester.pumpWidget(const MyApp());
       await tester.enterText(find.byKey(const Key('apiKeyField')), apiKey);
       await tester.tap(find.byKey(const Key('toggleButton')));
@@ -228,6 +270,160 @@ void main() {
 
       expect(find.text('Pixel: -'), findsOneWidget);
       expect(find.text('Round trip: -'), findsOneWidget);
+    });
+
+    testWidgets('passes the CMS geofences option to the plugin', (
+      WidgetTester tester,
+    ) async {
+      await start(tester); // starts with the option off
+      await tester.tap(find.byKey(const Key('toggleButton'))); // stop
+      await tester.pump();
+      arguments.clear();
+
+      await tester.tap(find.byKey(const Key('cloudGeofencesSwitch')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('toggleButton'))); // start again
+      await tester.pump();
+
+      expect(arguments['setCloudGeofences'], [true]);
+    });
+
+    testWidgets('adds a geofence around the current location and removes it', (
+      WidgetTester tester,
+    ) async {
+      await start(tester);
+      pointResponses.add(Future.value([7.0, 8.0]));
+      await native(tester, location(60.0));
+      await tester.pump();
+
+      await tester.tap(find.byKey(const Key('addGeofenceButton')));
+      await tester.pump();
+      await tester.pump();
+
+      final sent = (arguments['addGeofences'] as List).single as List;
+      final geofence = sent.single as Map;
+      expect(geofence['id'], 'example-geofence');
+      expect(geofence['floor'], 2);
+      final coordinates = (geofence['coordinates'] as List).cast<List>();
+      expect(coordinates, hasLength(4));
+      final lats = coordinates.map((c) => c[0] as double);
+      final lons = coordinates.map((c) => c[1] as double);
+      // the location (60.0, 24.0) is inside the square
+      expect(lats.reduce(min), lessThan(60.0));
+      expect(lats.reduce(max), greaterThan(60.0));
+      expect(lons.reduce(min), lessThan(24.0));
+      expect(lons.reduce(max), greaterThan(24.0));
+      expect(find.text('Remove geofence'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('addGeofenceButton')));
+      await tester.pump();
+      await tester.pump();
+
+      expect(arguments['removeGeofences'], [
+        ['example-geofence'],
+      ]);
+      expect(find.text('Add geofence here'), findsOneWidget);
+    });
+
+    testWidgets('shows the geofence events', (WidgetTester tester) async {
+      await start(tester);
+
+      await nativeEvent(tester, 'onGeofencesTriggered', {
+        'type': 'enter',
+        'geofences': [geoJson('g1', 'Lobby')],
+      });
+      // the time of the event and its age in seconds
+      expect(
+        find.textContaining(
+          RegExp(r'^Geofence event: enter Lobby \(\d\d:\d\d:\d\d \d+s\)$'),
+        ),
+        findsOneWidget,
+      );
+
+      await nativeEvent(tester, 'onGeofencesTriggered', {
+        'type': 'exit',
+        'geofences': [geoJson('g1', 'Lobby')],
+      });
+      expect(
+        find.textContaining(
+          RegExp(r'^Geofence event: exit Lobby \(\d\d:\d\d:\d\d \d+s\)$'),
+        ),
+        findsOneWidget,
+      );
+      // dispose the page: the timer that updates the age must be cancelled
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('removes the geofence when positioning stops', (
+      WidgetTester tester,
+    ) async {
+      await start(tester);
+      pointResponses.add(Future.value([7.0, 8.0]));
+      await native(tester, location(60.0));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('addGeofenceButton')));
+      await tester.pump();
+      await tester.pump();
+      arguments.remove('removeGeofences');
+
+      await tester.tap(find.byKey(const Key('toggleButton'))); // stop
+      await tester.pump();
+
+      expect(arguments['removeGeofences'], [
+        ['example-geofence'],
+      ]);
+      expect(find.text('Geofence event: -'), findsOneWidget);
+    });
+
+    testWidgets('removes a geofence whose addition finished after stopping', (
+      WidgetTester tester,
+    ) async {
+      await start(tester);
+      pointResponses.add(Future.value([7.0, 8.0]));
+      await native(tester, location(60.0));
+      await tester.pump();
+
+      addReply = Completer<Object?>();
+      await tester.tap(find.byKey(const Key('addGeofenceButton'))); // pending
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('toggleButton'))); // stop
+      await tester.pump();
+      // stopping did not know about the geofence that was being added
+      expect(arguments.containsKey('removeGeofences'), isFalse);
+
+      addReply!.complete(null);
+      await tester.pump();
+      await tester.pump();
+
+      expect(arguments['removeGeofences'], [
+        ['example-geofence'],
+      ]);
+    });
+
+    testWidgets('keeps the geofence when removing it fails', (
+      WidgetTester tester,
+    ) async {
+      await start(tester);
+      pointResponses.add(Future.value([7.0, 8.0]));
+      await native(tester, location(60.0));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('addGeofenceButton')));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Remove geofence'), findsOneWidget);
+
+      removeFails = true;
+      await tester.tap(find.byKey(const Key('addGeofenceButton')));
+      await tester.pump();
+      await tester.pump();
+      // still offered, so that the removal can be retried
+      expect(find.text('Remove geofence'), findsOneWidget);
+
+      removeFails = false;
+      await tester.tap(find.byKey(const Key('addGeofenceButton')));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Add geofence here'), findsOneWidget);
     });
   });
 }

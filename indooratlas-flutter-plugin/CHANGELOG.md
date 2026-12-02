@@ -8,6 +8,9 @@
 * iOS: update the IndoorAtlas iOS SDK to 3.8.1 and the minimum iOS version to 15.0 (Flutter 3.47).
 * iOS: implement `IndoorAtlas.setLocation` and `IAFloorplan.pointFromCoordinate` / `coordinateFromPoint`.
 * iOS: fix `IAFloorplan.topRight` latitude, and always send a POI / geofence payload like Android does.
+* Android: geofence events. `IAListener.onGeofence` / `IndoorAtlasListener.onGeofence` receive an `IAGeofenceEvent` when the device enters or exits a geofence. The geofences of the IndoorAtlas CMS are monitored with `IAConfiguration.cloudGeofences` (off by default), and geofences can be added from the app with `IndoorAtlas.addGeofences` / `removeGeofences`.
+* `IAGeofence.floor` is now nullable (null: every floor) and defaults to null instead of 0. Fix the polygon of the geofences of a venue, which only had its first vertex.
+* Android: an error thrown by a native method now reaches dart as a `PlatformException` with the exception type as the code, its message, and the stack trace as the details.
 * Rewrite the example app to exercise positioning, and fix the unit tests.
 
 ## 0.0.1

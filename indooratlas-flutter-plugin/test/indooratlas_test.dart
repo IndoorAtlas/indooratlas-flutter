@@ -166,4 +166,208 @@ void main() {
       expect(location.pixel!.y, 2.5);
     });
   });
+
+  group('geofences', () {
+    const apiKey = '00000000-0000-0000-0000-000000000000';
+
+    IAGeofence square(String id, {int? floor, String payload = ''}) =>
+        IAGeofence(
+          id: id,
+          name: 'name $id',
+          floor: floor,
+          payload: payload,
+          coordinates: [
+            IACoordinate(60.0, 24.0),
+            IACoordinate(60.0, 24.01),
+            IACoordinate(60.01, 24.01),
+            IACoordinate(60.01, 24.0),
+          ],
+        );
+
+    Map<String, Object?> geoJson(String id, {int? floor}) => {
+      'type': 'Feature',
+      'id': id,
+      'properties': {
+        'name': 'name $id',
+        'payload': '{"a":1}',
+        if (floor != null) 'floor': floor,
+      },
+      'geometry': {
+        'type': 'Polygon',
+        'coordinates': [
+          // GeoJSON positions are [lon, lat]
+          [
+            [24.0, 60.0],
+            [24.01, 60.0],
+            [24.01, 60.01],
+            [24.0, 60.01],
+          ],
+        ],
+      },
+    };
+
+    Future<void> native(
+      WidgetTester tester,
+      String method,
+      Map<String, Object?> arg,
+    ) async {
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(MethodCall(method, [arg])),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    setUp(() => IndoorAtlas.configure(const IAConfiguration(apiKey: apiKey)));
+
+    test('addGeofences sends the geofences to the native side', () async {
+      await IndoorAtlas.addGeofences([
+        square('a', floor: 2, payload: '{"x":1}'),
+        square('b'),
+      ]);
+
+      final call = calls.lastWhere((c) => c.method == 'addGeofences');
+      final sent = (call.arguments as List).single as List;
+      expect(sent, hasLength(2));
+      expect(sent[0], {
+        'id': 'a',
+        'name': 'name a',
+        'floor': 2,
+        'payload': '{"x":1}',
+        // [lat, lon], which is what the SDK expects
+        'coordinates': [
+          [60.0, 24.0],
+          [60.0, 24.01],
+          [60.01, 24.01],
+          [60.01, 24.0],
+        ],
+      });
+      expect((sent[1] as Map)['floor'], isNull);
+    });
+
+    test(
+      'addGeofences rejects invalid geofences without calling native',
+      () async {
+        calls.clear();
+        await expectLater(
+          IndoorAtlas.addGeofences([square('')]),
+          throwsA(isA<ArgumentError>()),
+        );
+        await expectLater(
+          IndoorAtlas.addGeofences([square('a'), square('a')]),
+          throwsA(isA<ArgumentError>()),
+        );
+        await expectLater(
+          IndoorAtlas.addGeofences([
+            IAGeofence(id: 'few', coordinates: [IACoordinate(1, 2)]),
+          ]),
+          throwsA(isA<ArgumentError>()),
+        );
+        await expectLater(
+          IndoorAtlas.addGeofences([square('a', payload: 'nope')]),
+          throwsA(isA<ArgumentError>()),
+        );
+        await expectLater(
+          IndoorAtlas.addGeofences([square('a', payload: '[1]')]),
+          throwsA(isA<ArgumentError>()),
+        );
+        expect(calls.where((c) => c.method == 'addGeofences'), isEmpty);
+      },
+    );
+
+    test('removeGeofences sends the ids to the native side', () async {
+      await IndoorAtlas.removeGeofences(['a', 'b']);
+
+      final call = calls.lastWhere((c) => c.method == 'removeGeofences');
+      expect(call.arguments, [
+        ['a', 'b'],
+      ]);
+    });
+
+    test('configuring cloudGeofences is sent to the native side', () {
+      IndoorAtlas.configure(
+        const IAConfiguration(apiKey: apiKey, cloudGeofences: true),
+      );
+
+      final call = calls.lastWhere((c) => c.method == 'setCloudGeofences');
+      expect(call.arguments, [true]);
+      expect(IndoorAtlas.configuration.cloudGeofences, isTrue);
+      expect(
+        IndoorAtlas.configuration.copyWith(indoorLock: false).cloudGeofences,
+        isTrue,
+      );
+    });
+
+    test('a geofence of the CMS without a floor applies to every floor', () {
+      final withFloor = IAGeofence.fromGeoJson(geoJson('f', floor: 3));
+      final without = IAGeofence.fromGeoJson(geoJson('g'));
+
+      expect(withFloor.floor, 3);
+      expect(without.floor, isNull);
+      // all the vertices are read, as latitude / longitude
+      expect(without.coordinates, hasLength(4));
+      expect(without.coordinates[1].latitude, 60.0);
+      expect(without.coordinates[1].longitude, 24.01);
+    });
+
+    testWidgets('native events are sent to the listeners', (
+      WidgetTester tester,
+    ) async {
+      final events = <IAGeofenceEvent>[];
+      final listener = IACallbackListener(
+        name: 'geofence test',
+        onStatusCb: null,
+        onLocationCb: null,
+        onVenueCb: null,
+        onFloorplanCb: null,
+        onWayfindingRouteCb: null,
+        onOrientationCb: null,
+        onHeadingCb: null,
+        onGeofenceCb: events.add,
+      );
+      IndoorAtlas.subscribe(listener);
+      addTearDown(() => IndoorAtlas.unsubscribe(listener));
+
+      await native(tester, 'onGeofencesTriggered', {
+        'type': 'enter',
+        'geofences': [geoJson('a', floor: 1), geoJson('b')],
+      });
+      await native(tester, 'onGeofencesTriggered', {
+        'type': 'exit',
+        'geofences': [geoJson('a', floor: 1)],
+      });
+
+      expect(events, hasLength(2));
+      expect(events[0].transition, IAGeofenceTransition.enter);
+      expect(events[0].geofences.map((g) => g.id), ['a', 'b']);
+      expect(events[0].geofences[0].floor, 1);
+      expect(events[1].transition, IAGeofenceTransition.exit);
+    });
+
+    testWidgets('listeners that do not handle geofences are not affected', (
+      WidgetTester tester,
+    ) async {
+      final locations = <IALocation>[];
+      final listener = IACallbackListener(
+        name: 'no geofence callback',
+        onStatusCb: null,
+        onLocationCb: locations.add,
+        onVenueCb: null,
+        onFloorplanCb: null,
+        onWayfindingRouteCb: null,
+        onOrientationCb: null,
+        onHeadingCb: null,
+      );
+      IndoorAtlas.subscribe(listener);
+      addTearDown(() => IndoorAtlas.unsubscribe(listener));
+
+      await native(tester, 'onGeofencesTriggered', {
+        'type': 'enter',
+        'geofences': [geoJson('a')],
+      });
+
+      expect(locations, isEmpty);
+    });
+  });
 }

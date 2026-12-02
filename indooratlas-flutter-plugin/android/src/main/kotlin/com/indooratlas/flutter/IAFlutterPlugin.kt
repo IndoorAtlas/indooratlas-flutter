@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.graphics.PointF
 import android.Manifest
 import android.util.Log
+import org.json.JSONObject
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -33,6 +34,7 @@ import com.indooratlas.android.sdk.IAWayfindingRequest
 import com.indooratlas.android.sdk.IAGeofence
 import com.indooratlas.android.sdk.IAGeofenceEvent
 import com.indooratlas.android.sdk.IAGeofenceListener
+import com.indooratlas.android.sdk.IAGeofenceRequest
 import com.indooratlas.android.sdk.IAPOI
 import com.indooratlas.android.sdk.resources.IAFloorPlan
 import com.indooratlas.android.sdk.resources.IALatLng
@@ -58,20 +60,45 @@ private fun IAPOI2Map(poi: IAPOI): Map<String, Any> {
 }
 
 private fun IAGeofence2Map(geofence: IAGeofence): Map<String, Any> {
-  var vertices: List<Double> = geofence.edges.flatMap { listOf(it[1], it[0]) }
+  // the SDK edges are {lat, lon}, GeoJSON positions are [lon, lat]
+  val ring: List<List<Double>> = geofence.edges.map { listOf(it[1], it[0]) }
+  val properties = mutableMapOf<String, Any>(
+    "name" to (geofence.name ?: ""),
+    "payload" to (if (geofence.hasPayload()) geofence.payload.toString() else "")
+  )
+  // a geofence without a floor applies to every floor
+  if (geofence.hasFloor()) properties["floor"] = geofence.floor
   return mapOf(
     "type" to "Feature",
     "id" to geofence.id,
-    "properties" to mapOf(
-      "name" to geofence.name,
-      "floor" to geofence.floor,
-      "payload" to geofence.payload.toString()
-    ),
+    "properties" to properties,
     "geometry" to mapOf(
       "type" to "Polygon",
-      "coordinates" to listOf(listOf(vertices))
+      "coordinates" to listOf(ring)
     )
   )
+}
+
+private fun IAGeofenceEvent2Map(event: IAGeofenceEvent): Map<String, Any> {
+  return mapOf(
+    "type" to (if (event.geofenceTransition == IAGeofence.GEOFENCE_TRANSITION_ENTER) "enter" else "exit"),
+    "geofences" to event.triggeringGeofences.map { IAGeofence2Map(it) }
+  )
+}
+
+// Builds a geofence from the map that IAGeofence.toMap() sends from dart
+private fun IAGeofenceFromMap(map: Map<*, *>): IAGeofence {
+  val builder = IAGeofence.Builder()
+    .withId(map["id"] as String)
+    .withName(map["name"] as String)
+    .withEdges((map["coordinates"] as List<*>).map { c ->
+      val position = c as List<*>
+      doubleArrayOf((position[0] as Number).toDouble(), (position[1] as Number).toDouble())
+    })
+  (map["floor"] as? Int)?.let { builder.withFloor(it) }
+  val payload = map["payload"] as? String
+  if (!payload.isNullOrEmpty()) builder.withPayload(JSONObject(payload))
+  return builder.build()
 }
 
 private fun IAFloorplan2Map(floorplan: IAFloorPlan): Map<String, Any> {
@@ -195,6 +222,10 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
   private var _locationServiceRunning = false
   // floorplans seen in regions and locations, needed for the coordinate <-> pixel conversions
   private val _floorPlans = mutableMapOf<String, IAFloorPlan>()
+  // geofences added from the app, and whether the geofences defined in the CMS are monitored
+  private val _geofences = LinkedHashMap<String, IAGeofence>()
+  private var _cloudGeofences = false
+  private var _geofencesRegistered = false
 
   private val PERMISSION_REQUEST_CODE = 444444
 
@@ -266,7 +297,7 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
   }
 
   override fun onGeofencesTriggered(event: IAGeofenceEvent) {
-    // _channel.invokeMethod("onGeofencesTriggered", listOf(IAGeofenceEvent2Map(event)))
+    _channel.invokeMethod("onGeofencesTriggered", listOf(IAGeofenceEvent2Map(event)))
   }
 
   override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray): Boolean {
@@ -314,6 +345,53 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
       requestPermissions()
       _locationServiceRunning = false
       _locationManager = IALocationManager.create(_context, bundle)
+      // the new manager does not know the geofences yet
+      _geofencesRegistered = false
+      updateGeofences()
+    }
+  }
+
+  // (Re)registers the cloud and app geofences to the SDK. Call on the main thread.
+  private fun updateGeofences() {
+    val manager = _locationManager ?: return
+    if (_geofencesRegistered) {
+      manager.removeGeofenceUpdates(this)
+      _geofencesRegistered = false
+    }
+    if (!_cloudGeofences && _geofences.isEmpty()) return
+    val request = IAGeofenceRequest.Builder()
+      .withCloudGeofences(_cloudGeofences)
+      .withGeofences(_geofences.values.toList())
+      .build()
+    manager.addGeofences(request, this)
+    _geofencesRegistered = true
+  }
+
+  fun setCloudGeofences(enabled: Boolean?) {
+    val value = enabled == true
+    _handler.post {
+      if (value == _cloudGeofences) return@post
+      _cloudGeofences = value
+      updateGeofences()
+    }
+  }
+
+  // Adds the geofences, or replaces the ones that have the same id
+  fun addGeofences(geofences: ArrayList<*>?) {
+    // build them before posting so that invalid input is reported back to dart
+    val added = geofences!!.map { IAGeofenceFromMap(it as Map<*, *>) }
+    _handler.post {
+      added.forEach { _geofences[it.id] = it }
+      updateGeofences()
+    }
+  }
+
+  fun removeGeofences(ids: ArrayList<*>?) {
+    val removed = ids!!.map { it as String }
+    _handler.post {
+      removed.forEach { _geofences.remove(it) }
+      _locationManager?.removeGeofences(removed)
+      updateGeofences()
     }
   }
 
@@ -507,7 +585,9 @@ class IAFlutterPlugin: FlutterPlugin, MethodCallHandler, ActivityAware {
       }
     } catch (e: Exception) {
       e.printStackTrace()
-      result.error(e.message!!, e.getStackTrace().toString(), null)
+      // reflection wraps the exception thrown by the method, and it has no message itself
+      val cause = (e as? java.lang.reflect.InvocationTargetException)?.targetException ?: e
+      result.error(cause.javaClass.simpleName, cause.message, Log.getStackTraceString(cause))
     }
   }
 

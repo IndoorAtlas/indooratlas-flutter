@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -130,13 +131,15 @@ class IARoute {
 class IAGeofence {
   final String id;
   final String name;
-  final int floor;
+  // null: the geofence applies to every floor
+  final int? floor;
   late final List<IACoordinate> coordinates;
+  // a JSON object as text, or '' when there is no payload
   final String payload;
   IAGeofence({
     required this.id,
     this.name = '',
-    this.floor = 0,
+    this.floor,
     required this.coordinates,
     this.payload = '',
   });
@@ -152,6 +155,34 @@ class IAGeofence {
     this.coordinates = coords;
   }
   // TODO: toGeoJson
+
+  // The format that the native side reads when geofences are added from the app
+  Map<String, Object?> toMap() => {
+        'id': id,
+        'name': name,
+        'floor': floor,
+        'payload': payload,
+        'coordinates': [for (final c in coordinates) [c.latitude, c.longitude]],
+      };
+}
+
+enum IAGeofenceTransition {
+  enter,
+  exit,
+}
+
+// Sent when the device enters or exits geofences
+class IAGeofenceEvent {
+  final IAGeofenceTransition transition;
+  final List<IAGeofence> geofences;
+  IAGeofenceEvent(this.transition, this.geofences);
+  IAGeofenceEvent.fromMap(Map map)
+      : transition = map['type'] == 'enter'
+            ? IAGeofenceTransition.enter
+            : IAGeofenceTransition.exit,
+        geofences = [
+          for (final g in map['geofences']) IAGeofence.fromGeoJson(g)
+        ];
 }
 
 class IAPOI {
@@ -290,6 +321,9 @@ class IAConfiguration {
   final IAPositioningMode positioningMode;
   final int? floorLock;
   final bool indoorLock;
+  // Monitor the geofences that are defined in the IndoorAtlas CMS, and send their enter/exit
+  // events to IAListener.onGeofence
+  final bool cloudGeofences;
   const IAConfiguration({
     required this.apiKey,
     this.endpoint = '',
@@ -298,6 +332,7 @@ class IAConfiguration {
     this.positioningMode = IAPositioningMode.highAccuracy,
     this.floorLock = null,
     this.indoorLock = true,
+    this.cloudGeofences = false,
   });
 
   IAConfiguration copyWithEx({
@@ -308,6 +343,7 @@ class IAConfiguration {
     IAPositioningMode? positioningMode,
     int? floorLock, // this is always applied
     bool? indoorLock,
+    bool? cloudGeofences,
   }) =>
       IAConfiguration(
         apiKey: apiKey ?? this.apiKey,
@@ -317,6 +353,7 @@ class IAConfiguration {
         positioningMode: positioningMode ?? this.positioningMode,
         floorLock: floorLock,
         indoorLock: indoorLock ?? this.indoorLock,
+        cloudGeofences: cloudGeofences ?? this.cloudGeofences,
       );
 
   IAConfiguration copyWith({
@@ -326,6 +363,7 @@ class IAConfiguration {
     double? minIntervalSeconds,
     IAPositioningMode? positioningMode,
     bool? indoorLock,
+    bool? cloudGeofences,
   }) =>
       this.copyWithEx(
         apiKey: apiKey,
@@ -335,6 +373,7 @@ class IAConfiguration {
         positioningMode: positioningMode,
         floorLock: this.floorLock,
         indoorLock: indoorLock,
+        cloudGeofences: cloudGeofences,
       );
 
   IAConfiguration copyFloorLocked(int? floorLock) =>
@@ -351,7 +390,8 @@ abstract class IAListener {
   final UniqueKey key; // make sure every instance is unique
   final String name;
   // TODO: add IAWayfindingRequest
-  // TODO: add IAGeofence array (for dynamic geofences)
+  // Geofences are added with IndoorAtlas.addGeofences and the CMS ones are enabled with
+  // IAConfiguration.cloudGeofences. The events are sent to every listener.
   IAListener(this.name) : key = UniqueKey();
   void onStatus(IAStatus status, String message);
   void onLocation(IALocation location);
@@ -360,6 +400,8 @@ abstract class IAListener {
   void onWayfindingRoute(IARoute route, IAWayfindingRequest? request);
   void onOrientation(double x, double y, double z, double w);
   void onHeading(double heading);
+  // not abstract, so that existing listeners keep compiling
+  void onGeofence(IAGeofenceEvent event) {}
 }
 
 class IndoorAtlas {
@@ -477,6 +519,13 @@ class IndoorAtlas {
     return Future.value();
   }
 
+  static Future<void> _onGeofencesTriggered(Map event) {
+    final e = IAGeofenceEvent.fromMap(event);
+    // a copy, a listener may change the set while it is notified
+    List.of(_listeners).forEach((l) => l.onGeofence(e));
+    return Future.value();
+  }
+
   static Future<void> _onPermissionsGranted(bool granted) {
     if (!_permissions && granted && _initialized) {
       // reinitialize
@@ -533,6 +582,8 @@ class IndoorAtlas {
               return Function.apply(_onHeadingChanged, call.arguments);
             case 'onWayfindingUpdate':
               return Function.apply(_onWayfindingUpdate, call.arguments);
+            case 'onGeofencesTriggered':
+              return Function.apply(_onGeofencesTriggered, call.arguments);
             case 'onPermissionsGranted':
               return Function.apply(_onPermissionsGranted, call.arguments);
           }
@@ -550,6 +601,11 @@ class IndoorAtlas {
       _debug('init done');
       _initialized = true;
     }
+
+    if (opts.cloudGeofences != _opts.cloudGeofences) {
+      _debug('cloudGeofences changed');
+    }
+    _nativeInitialized('setCloudGeofences', [opts.cloudGeofences]);
 
     if (_listeners.isEmpty) {
       _debug('stopping positioning');
@@ -613,6 +669,39 @@ class IndoorAtlas {
     }
     _nativeInitialized(
         'setLocation', [pos.latitude, pos.longitude, pos.floor, pos.accuracy]);
+  }
+
+  // Adds geofences from the app and monitors them. A geofence with an id that already exists is
+  // replaced. The enter/exit events are sent to IAListener.onGeofence.
+  static Future<void> addGeofences(List<IAGeofence> geofences) async {
+    final ids = <String>{};
+    for (final g in geofences) {
+      if (g.id.isEmpty) {
+        throw ArgumentError('geofence id must not be empty');
+      }
+      if (!ids.add(g.id)) {
+        throw ArgumentError('duplicate geofence id: ${g.id}');
+      }
+      if (g.coordinates.length < 3) {
+        throw ArgumentError('geofence ${g.id} needs at least 3 coordinates');
+      }
+      if (g.payload.isNotEmpty) {
+        try {
+          if (jsonDecode(g.payload) is! Map) throw FormatException();
+        } on FormatException {
+          throw ArgumentError(
+              'the payload of geofence ${g.id} must be a JSON object');
+        }
+      }
+    }
+    if (geofences.isEmpty) return;
+    await _native('addGeofences', [geofences.map((g) => g.toMap()).toList()]);
+  }
+
+  // Stops monitoring the geofences that were added with addGeofences
+  static Future<void> removeGeofences(List<String> ids) async {
+    if (ids.isEmpty) return;
+    await _native('removeGeofences', [ids]);
   }
 
   static void subscribe(IAListener listener) {
@@ -716,6 +805,7 @@ typedef IAOnWayfindingRouteCb = void Function(
     IARoute route, IAWayfindingRequest? request);
 typedef IAOnOrientationCb = void Function(
     double x, double y, double z, double w);
+typedef IAOnGeofenceCb = void Function(IAGeofenceEvent event);
 
 class IACallbackListener extends IAListener {
   final IAOnStatusCb? onStatusCb;
@@ -725,6 +815,7 @@ class IACallbackListener extends IAListener {
   final IAOnWayfindingRouteCb? onWayfindingRouteCb;
   final IAOnOrientationCb? onOrientationCb;
   final ValueSetter<double>? onHeadingCb;
+  final IAOnGeofenceCb? onGeofenceCb;
   IACallbackListener({
     required String name,
     required this.onStatusCb,
@@ -734,6 +825,7 @@ class IACallbackListener extends IAListener {
     required this.onWayfindingRouteCb,
     required this.onOrientationCb,
     required this.onHeadingCb,
+    this.onGeofenceCb,
   }) : super(name);
 
   @override
@@ -770,6 +862,11 @@ class IACallbackListener extends IAListener {
   void onHeading(double heading) {
     onHeadingCb?.call(heading);
   }
+
+  @override
+  void onGeofence(IAGeofenceEvent event) {
+    onGeofenceCb?.call(event);
+  }
 }
 
 class IndoorAtlasListener extends StatefulWidget {
@@ -788,6 +885,7 @@ class IndoorAtlasListener extends StatefulWidget {
     IAOnWayfindingRouteCb? onWayfindingRoute,
     IAOnOrientationCb? onOrientation,
     ValueSetter<double>? onHeading,
+    IAOnGeofenceCb? onGeofence,
   })  : listener = IACallbackListener(
           name: name,
           onStatusCb: onStatus,
@@ -797,6 +895,7 @@ class IndoorAtlasListener extends StatefulWidget {
           onWayfindingRouteCb: onWayfindingRoute,
           onOrientationCb: onOrientation,
           onHeadingCb: onHeading,
+          onGeofenceCb: onGeofence,
         ),
         super(key: key);
   @override

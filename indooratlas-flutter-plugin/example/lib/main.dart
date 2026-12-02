@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:indooratlas/indooratlas.dart';
 
@@ -8,6 +11,8 @@ const _defaultApiKey = String.fromEnvironment('INDOORATLAS_API_KEY');
 
 // The plugin rejects keys of any other length.
 const _apiKeyLength = 36;
+
+const _geofenceId = 'example-geofence';
 
 void main() {
   runApp(const MyApp());
@@ -44,9 +49,16 @@ class _ExamplePageState extends State<ExamplePage> {
   double? _heading;
   IAPoint? _pixel;
   IACoordinate? _roundTrip;
+  bool _cloudGeofences = false;
+  bool _geofenceAdded = false;
+  String _geofenceEvent = '-';
+  DateTime? _geofenceEventTime;
+  // updates the age of the geofence event, runs only while an event is shown
+  Timer? _ticker;
 
   @override
   void dispose() {
+    _ticker?.cancel();
     _keyController.dispose();
     super.dispose();
   }
@@ -70,6 +82,63 @@ class _ExamplePageState extends State<ExamplePage> {
     }
   }
 
+  // Adds a square of about 20 m around the location, on its floor, and monitors it.
+  Future<void> _addGeofence(IALocation location) async {
+    const halfSide = 10.0; // meters
+    final dLat = halfSide / 111320;
+    final dLon = halfSide / (111320 * cos(location.latitude * pi / 180));
+    final geofence = IAGeofence(
+      id: _geofenceId,
+      name: 'Example geofence',
+      floor: location.floor,
+      payload: '{"source":"example"}',
+      coordinates: [
+        IACoordinate(location.latitude - dLat, location.longitude - dLon),
+        IACoordinate(location.latitude - dLat, location.longitude + dLon),
+        IACoordinate(location.latitude + dLat, location.longitude + dLon),
+        IACoordinate(location.latitude + dLat, location.longitude - dLon),
+      ],
+    );
+    try {
+      await IndoorAtlas.addGeofences([geofence]);
+    } catch (e) {
+      debugPrint('adding the geofence failed: $e');
+      return;
+    }
+    if (!mounted) return;
+    if (_running) {
+      setState(() => _geofenceAdded = true);
+      return;
+    }
+    // Positioning was stopped while the geofence was being added, so stopping did not know
+    // about it. Remove it again, and if that fails keep it known so the removal can be retried.
+    try {
+      await IndoorAtlas.removeGeofences([_geofenceId]);
+    } catch (e) {
+      debugPrint('removing the geofence failed: $e');
+      if (mounted) setState(() => _geofenceAdded = true);
+    }
+  }
+
+  Future<void> _removeGeofence() async {
+    try {
+      await IndoorAtlas.removeGeofences([_geofenceId]);
+      if (mounted) setState(() => _geofenceAdded = false);
+    } catch (e) {
+      // The geofence is still registered: keep the flag so that removing it can be retried.
+      debugPrint('removing the geofence failed: $e');
+    }
+  }
+
+  // " (18:30:31 13s)": the time of the geofence event and how long ago it was
+  String _geofenceEventAge() {
+    final time = _geofenceEventTime;
+    if (time == null) return '';
+    String two(int n) => n.toString().padLeft(2, '0');
+    final seconds = DateTime.now().difference(time).inSeconds;
+    return ' (${two(time.hour)}:${two(time.minute)}:${two(time.second)} ${seconds}s)';
+  }
+
   void _toggle() {
     final apiKey = _keyController.text.trim();
     if (!_running && apiKey.length != _apiKeyLength) {
@@ -83,8 +152,15 @@ class _ExamplePageState extends State<ExamplePage> {
     setState(() {
       _running = !_running;
       if (_running) {
-        IndoorAtlas.configure(IAConfiguration(apiKey: apiKey));
+        IndoorAtlas.configure(
+          IAConfiguration(apiKey: apiKey, cloudGeofences: _cloudGeofences),
+        );
       } else {
+        if (_geofenceAdded) _removeGeofence();
+        _geofenceEvent = '-';
+        _geofenceEventTime = null;
+        _ticker?.cancel();
+        _ticker = null;
         _status = null;
         _location = null;
         _venue = null;
@@ -113,6 +189,7 @@ class _ExamplePageState extends State<ExamplePage> {
                 '${_pixel!.y.toStringAsFixed(1)}'}',
       'Round trip: ${_roundTrip == null ? '-' : '${_roundTrip!.latitude.toStringAsFixed(6)}, '
                 '${_roundTrip!.longitude.toStringAsFixed(6)}'}',
+      'Geofence event: $_geofenceEvent${_geofenceEventAge()}',
     ];
     return Scaffold(
       appBar: AppBar(title: const Text('IndoorAtlas Flutter example')),
@@ -137,6 +214,17 @@ class _ExamplePageState extends State<ExamplePage> {
         onFloorplan: (enter, floorplan) =>
             setState(() => _floorplan = enter ? floorplan : null),
         onHeading: (heading) => setState(() => _heading = heading),
+        onGeofence: (event) => setState(() {
+          final names = event.geofences
+              .map((g) => g.name.isEmpty ? g.id : g.name)
+              .join(', ');
+          _geofenceEvent = '${event.transition.name} $names';
+          _geofenceEventTime = DateTime.now();
+          _ticker ??= Timer.periodic(
+            const Duration(seconds: 1),
+            (_) => setState(() {}),
+          );
+        }),
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
@@ -145,6 +233,15 @@ class _ExamplePageState extends State<ExamplePage> {
               controller: _keyController,
               enabled: !_running,
               decoration: const InputDecoration(labelText: 'API key'),
+            ),
+            SwitchListTile(
+              key: const Key('cloudGeofencesSwitch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Monitor the geofences of the CMS'),
+              value: _cloudGeofences,
+              onChanged: _running
+                  ? null
+                  : (value) => setState(() => _cloudGeofences = value),
             ),
             const SizedBox(height: 16),
             FilledButton(
@@ -162,6 +259,15 @@ class _ExamplePageState extends State<ExamplePage> {
                     ? null
                     : () => IndoorAtlas.setLocation(loc),
                 child: const Text('Set location to current'),
+              ),
+              OutlinedButton(
+                key: const Key('addGeofenceButton'),
+                onPressed: _geofenceAdded
+                    ? _removeGeofence
+                    : (loc == null ? null : () => _addGeofence(loc)),
+                child: Text(
+                  _geofenceAdded ? 'Remove geofence' : 'Add geofence here',
+                ),
               ),
             ],
           ],
