@@ -431,6 +431,14 @@ class IndoorAtlas {
   // getter
   static IAConfiguration _givenOpts = IAConfiguration(apiKey: '');
 
+  // What the native side has been sent since 'initialize', so that _applyOptions only sends the
+  // changes. Re-sending unchanged settings must not touch native positioning: a restart
+  // cold-starts the SDK, which loses accuracy (and e.g. fails the first wayfinding route).
+  static IAConfiguration? _sentOpts; // positioning settings; null: send all
+  static bool? _sentCloudGeofences;
+  static bool _positioningStarted = false;
+  static IAWayfindingRequest? _sentWayfinding;
+
   // Latest trace id is cached here
   static String? _traceId;
 
@@ -600,50 +608,82 @@ class IndoorAtlas {
       _native('initialize', ['0.0.1', opts.apiKey, opts.endpoint]);
       _debug('init done');
       _initialized = true;
+      // a new native location manager: nothing has been sent to it
+      _sentOpts = null;
+      _sentCloudGeofences = null;
+      _positioningStarted = false;
+      _sentWayfinding = null;
     }
 
-    if (opts.cloudGeofences != _opts.cloudGeofences) {
+    if (opts.cloudGeofences != _sentCloudGeofences) {
       _debug('cloudGeofences changed');
+      _nativeInitialized('setCloudGeofences', [opts.cloudGeofences]);
+      _sentCloudGeofences = opts.cloudGeofences;
     }
-    _nativeInitialized('setCloudGeofences', [opts.cloudGeofences]);
+
+    // The positioning settings are sent when they changed, and all of them before positioning
+    // starts (nothing to restart then).
+    final sent = _positioningStarted ? _sentOpts : null;
+    bool changed(Object? Function(IAConfiguration o) field) =>
+        sent == null || field(opts) != field(sent);
 
     if (_listeners.isEmpty) {
-      _debug('stopping positioning');
-      _nativeInitialized('stopPositioning');
+      if (_positioningStarted) {
+        _debug('stopping positioning');
+        _nativeInitialized('stopPositioning');
+        _positioningStarted = false;
+      }
       _resetState();
     } else {
-      _debug('starting positioning');
-      if (opts.minChangeMeters != _opts.minChangeMeters)
-        _debug('minChangeMeters changed');
-      if (opts.minIntervalSeconds != _opts.minIntervalSeconds)
-        _debug('minIntervalSeconds changed');
-      _nativeInitialized('setOutputThresholds',
-          [opts.minChangeMeters, opts.minIntervalSeconds]);
-      if (opts.positioningMode != _opts.positioningMode)
-        _debug('positioningMode changed');
-      _nativeInitialized('setPositioningMode', [opts.positioningMode.index]);
-      _nativeInitialized('startPositioning');
-      if (opts.indoorLock != _opts.indoorLock) _debug('indoorLock changed');
-      _nativeInitialized('lockIndoors', [opts.indoorLock]);
-      if (opts.floorLock != _opts.floorLock) _debug('floorLock changed');
-      if (opts.floorLock != null) {
-        _nativeInitialized('lockFloor', [opts.floorLock!]);
-      } else {
-        _nativeInitialized('unlockFloor');
+      // Changing these does not restart positioning: the native side applies a changed request
+      // to running positioning.
+      if (changed((o) => o.minChangeMeters) ||
+          changed((o) => o.minIntervalSeconds)) {
+        _debug('output thresholds changed');
+        _nativeInitialized('setOutputThresholds',
+            [opts.minChangeMeters, opts.minIntervalSeconds]);
       }
+      if (changed((o) => o.positioningMode)) {
+        _debug('positioningMode changed');
+        _nativeInitialized('setPositioningMode', [opts.positioningMode.index]);
+      }
+      // all the settings are sent before positioning starts, so that the first location is
+      // produced with them
+      if (changed((o) => o.indoorLock)) {
+        _debug('indoorLock changed');
+        _nativeInitialized('lockIndoors', [opts.indoorLock]);
+      }
+      if (changed((o) => o.floorLock)) {
+        _debug('floorLock changed');
+        if (opts.floorLock != null) {
+          _nativeInitialized('lockFloor', [opts.floorLock!]);
+        } else {
+          _nativeInitialized('unlockFloor');
+        }
+      }
+      if (!_positioningStarted) {
+        _debug('starting positioning');
+        _nativeInitialized('startPositioning');
+        _positioningStarted = true;
+      }
+      _sentOpts = opts;
     }
 
-    if (_wayfinding == null) {
-      _debug('stopping wayfinding');
-      _nativeInitialized('stopWayfinding');
-      _resetWayfinding();
-    } else {
-      _debug('starting wayfinding');
-      _nativeInitialized('startWayfinding', [
-        _wayfinding!.destination.latitude,
-        _wayfinding!.destination.longitude,
-        _wayfinding!.floor
-      ]);
+    // only when the request changed: requesting the same route again is not needed
+    if (!identical(_wayfinding, _sentWayfinding)) {
+      if (_wayfinding == null) {
+        _debug('stopping wayfinding');
+        _nativeInitialized('stopWayfinding');
+        _resetWayfinding();
+      } else {
+        _debug('starting wayfinding');
+        _nativeInitialized('startWayfinding', [
+          _wayfinding!.destination.latitude,
+          _wayfinding!.destination.longitude,
+          _wayfinding!.floor
+        ]);
+      }
+      _sentWayfinding = _wayfinding;
     }
 
     _opts = opts;

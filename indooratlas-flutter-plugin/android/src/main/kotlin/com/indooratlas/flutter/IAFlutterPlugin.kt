@@ -452,6 +452,20 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
     }
   }
 
+  // The values set in _locationRequest, to skip the calls that do not change them
+  private var _priority: Int? = null
+  private var _smallestDisplacement: Float? = null
+  private var _fastestIntervalMs: Long? = null
+
+  // Applies a changed _locationRequest to running positioning. Call on the main thread.
+  // Never stops positioning: removeLocationUpdates + requestLocationUpdates would cold-start the
+  // SDK, which loses accuracy and makes e.g. the first wayfinding route fail.
+  private fun updateRunningRequest() {
+    if (_locationServiceRunning) {
+      _locationManager?.requestLocationUpdates(_locationRequest, this)
+    }
+  }
+
   fun setPositioningMode(mode: Int?) {
     var prio = 0
     when (mode) {
@@ -459,7 +473,12 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
       1 -> prio = IALocationRequest.PRIORITY_LOW_POWER
       2 -> prio = IALocationRequest.PRIORITY_CART_MODE
     }
-    _locationRequest.setPriority(prio)
+    _handler.post {
+      if (prio == _priority) return@post
+      _priority = prio
+      _locationRequest.setPriority(prio)
+      updateRunningRequest()
+    }
   }
 
   fun setOutputThresholds(distance: Double?, interval: Double?) {
@@ -467,11 +486,16 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
       // figure out how to return error
       return
     }
-    val wasRunning = _locationServiceRunning
-    if (wasRunning) stopPositioning()
-    if (distance!! >= 0) _locationRequest.setSmallestDisplacement(distance!!.toFloat())
-    if (interval!! >= 0) _locationRequest.setFastestInterval((interval!! * 1000 /* s -> ms */).toLong())
-    if (wasRunning) startPositioning()
+    val displacement = distance.toFloat()
+    val intervalMs = (interval * 1000 /* s -> ms */).toLong()
+    _handler.post {
+      if (displacement == _smallestDisplacement && intervalMs == _fastestIntervalMs) return@post
+      _smallestDisplacement = displacement
+      _fastestIntervalMs = intervalMs
+      _locationRequest.setSmallestDisplacement(displacement)
+      _locationRequest.setFastestInterval(intervalMs)
+      updateRunningRequest()
+    }
   }
 
   fun setSensitivities(orientationSensitivity: Double?, headingSensitivity: Double?) {
@@ -486,7 +510,8 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
 
   fun startPositioning() {
     _handler.post {
-      if (_locationManager != null) {
+      // already running: requesting again could restart positioning
+      if (_locationManager != null && !_locationServiceRunning) {
         _locationManager?.registerRegionListener(this)
         _locationManager?.registerOrientationListener(_orientationRequest, this)
         _locationManager?.requestLocationUpdates(_locationRequest, this)

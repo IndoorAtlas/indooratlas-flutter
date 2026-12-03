@@ -131,6 +131,110 @@ void main() {
     });
   });
 
+  // Restarting native positioning cold-starts the SDK, which loses accuracy.
+  group('native positioning is not restarted', () {
+    const apiKey = '00000000-0000-0000-0000-000000000000';
+    late IACallbackListener listener;
+
+    IACallbackListener make(String name) => IACallbackListener(
+      name: name,
+      onStatusCb: null,
+      onLocationCb: null,
+      onVenueCb: null,
+      onFloorplanCb: null,
+      onWayfindingRouteCb: null,
+      onOrientationCb: null,
+      onHeadingCb: null,
+    );
+
+    List<String> methods() => calls.map((c) => c.method).toList();
+
+    setUp(() {
+      IndoorAtlas.configure(const IAConfiguration(apiKey: apiKey));
+      listener = make('positioning');
+      IndoorAtlas.subscribe(listener);
+      calls.clear();
+    });
+
+    tearDown(() {
+      IndoorAtlas.stopWayfinding();
+      IndoorAtlas.unsubscribe(listener);
+    });
+
+    test('starting and stopping wayfinding sends only the wayfinding calls', () {
+      final request = IAWayfindingRequest(
+        destination: IACoordinate(60.0, 24.0),
+        floor: 2,
+      );
+      IndoorAtlas.startWayfindingTo(request);
+      expect(methods(), ['startWayfinding']);
+      expect(calls.single.arguments, [60.0, 24.0, 2]);
+
+      calls.clear();
+      IndoorAtlas.stopWayfindingTo(request);
+      expect(methods(), ['stopWayfinding']);
+    });
+
+    test('another listener subscribing or leaving sends nothing', () {
+      IndoorAtlas.startWayfindingTo(
+        IAWayfindingRequest(destination: IACoordinate(60.0, 24.0), floor: 2),
+      );
+      calls.clear();
+
+      final other = make('other');
+      IndoorAtlas.subscribe(other);
+      IndoorAtlas.unsubscribe(other);
+      // in particular, no startWayfinding: the route is not requested again
+      expect(methods(), isEmpty);
+    });
+
+    test('configuring the same options again sends nothing', () {
+      IndoorAtlas.configure(const IAConfiguration(apiKey: apiKey));
+      expect(methods(), isEmpty);
+    });
+
+    test('changed settings are sent without stopping positioning', () {
+      IndoorAtlas.configure(
+        const IAConfiguration(
+          apiKey: apiKey,
+          minChangeMeters: 2,
+          positioningMode: IAPositioningMode.lowPower,
+          floorLock: 3,
+        ),
+      );
+      expect(methods(), [
+        'setOutputThresholds',
+        'setPositioningMode',
+        'lockFloor',
+      ]);
+      expect(calls.first.arguments, [2.0, 2.0]);
+
+      calls.clear();
+      IndoorAtlas.configure(const IAConfiguration(apiKey: apiKey));
+      expect(methods(), [
+        'setOutputThresholds',
+        'setPositioningMode',
+        'unlockFloor',
+      ]);
+    });
+
+    test('after the last listener left, starting again sends all settings', () {
+      IndoorAtlas.unsubscribe(listener);
+      expect(methods(), ['stopPositioning']);
+
+      calls.clear();
+      IndoorAtlas.subscribe(listener);
+      expect(methods(), [
+        'setOutputThresholds',
+        'setPositioningMode',
+        'lockIndoors',
+        'unlockFloor',
+        // after all the settings
+        'startPositioning',
+      ]);
+    });
+  });
+
   group('IALocation.fromMap', () {
     final base = {
       'latitude': 60.0,
