@@ -434,7 +434,9 @@ public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDel
         default:
             break
         }
-        _locationManager.desiredAccuracy = accuracy
+        if _locationManager.desiredAccuracy != accuracy {
+            _locationManager.desiredAccuracy = accuracy
+        }
     }
     
     func setOutputThresholds(distance: Double, interval: Double) {
@@ -442,23 +444,19 @@ public class SwiftIAFlutterPlugin: NSObject, FlutterPlugin, IALocationManagerDel
           // figure out how to return error
           return
         }
-        let wasRunning = _locationServiceRunning
-        if wasRunning {
-            stopPositioning()
-        }
-        if distance >= 0 {
+        // Never stops positioning: stopping and starting would cold-start the SDK, which loses
+        // accuracy and makes e.g. the first wayfinding route fail.
+        if distance >= 0 && distance != _locationManager.distanceFilter {
             _locationManager.distanceFilter = distance
         }
-        if interval >= 0 {
+        if interval >= 0 && interval != _locationManager.timeFilter {
             _locationManager.timeFilter = interval
         }
-        if wasRunning {
-            startPositioning()
-        }
-        
     }
     
     func startPositioning() {
+        // already running: starting again could restart positioning
+        if _locationServiceRunning { return }
         _locationManager.startUpdatingLocation()
         _locationServiceRunning = true
     }

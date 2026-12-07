@@ -13,6 +13,7 @@
 * iOS: the SDK monitors the CMS geofences automatically, so with `cloudGeofences: false` their events are dropped by the plugin.
 * Android: an error thrown by a native method now reaches dart as a `PlatformException` with the exception type as the code, its message, and the stack trace as the details.
 * Rewrite the example app to exercise positioning, and fix the unit tests.
+* Re-applying unchanged options, or changing the output thresholds or positioning mode, no longer restarts native positioning (a restart cold-starts the SDK, which loses accuracy and fails the first wayfinding route). Android and iOS.
 
 ## 0.0.1
 

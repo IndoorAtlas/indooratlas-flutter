@@ -69,6 +69,27 @@ void main() {
     expect(find.text('Enter a valid 36-character API key.'), findsOneWidget);
   });
 
+  testWidgets(
+    'The checks page needs a valid API key and opens from the idle page',
+    (WidgetTester tester) async {
+      await tester.pumpWidget(const MyApp());
+
+      await tester.tap(find.byKey(const Key('checksButton')));
+      await tester.pump();
+      expect(find.text('Enter a valid 36-character API key.'), findsOneWidget);
+      expect(find.byKey(const Key('run_firstRoute')), findsNothing);
+
+      await tester.enterText(find.byKey(const Key('apiKeyField')), apiKey);
+      await tester.tap(find.byKey(const Key('checksButton')));
+      await tester.pumpAndSettle();
+      // a button for each check
+      expect(find.byKey(const Key('run_firstRoute')), findsOneWidget);
+      expect(find.byKey(const Key('run_floorLock')), findsOneWidget);
+      // nothing runs until the checks are started
+      expect(calls, isEmpty);
+    },
+  );
+
   testWidgets('Stop and start again restarts positioning', (
     WidgetTester tester,
   ) async {

@@ -4,6 +4,8 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:indooratlas/indooratlas.dart';
 
+import 'checks_page.dart';
+
 // Pass the API key at build time:
 //   flutter run --dart-define=INDOORATLAS_API_KEY=<your key>
 // or enter it in the text field in the app.
@@ -139,6 +141,22 @@ class _ExamplePageState extends State<ExamplePage> {
     return ' (${two(time.hour)}:${two(time.minute)}:${two(time.second)} ${seconds}s)';
   }
 
+  // Opens the on-device checks of native positioning, see checks_page.dart
+  void _openChecks() {
+    final apiKey = _keyController.text.trim();
+    if (apiKey.length != _apiKeyLength) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Enter a valid $_apiKeyLength-character API key.'),
+        ),
+      );
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => ChecksPage(apiKey: apiKey)),
+    );
+  }
+
   void _toggle() {
     final apiKey = _keyController.text.trim();
     if (!_running && apiKey.length != _apiKeyLength) {
@@ -249,6 +267,12 @@ class _ExamplePageState extends State<ExamplePage> {
               onPressed: _toggle,
               child: Text(_running ? 'Stop positioning' : 'Start positioning'),
             ),
+            if (!_running)
+              OutlinedButton(
+                key: const Key('checksButton'),
+                onPressed: _openChecks,
+                child: const Text('Positioning checks'),
+              ),
             const SizedBox(height: 16),
             for (final row in rows) Text(row, key: Key(row.split(':')[0])),
             if (_running) ...[
