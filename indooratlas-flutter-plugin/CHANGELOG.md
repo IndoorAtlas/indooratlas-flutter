@@ -12,6 +12,7 @@
 * `IAGeofence.floor` is now nullable (null: every floor) and defaults to null instead of 0. Fix the polygon of the geofences of a venue, which only had its first vertex (also on iOS, where the floor of a geofence without a floor was 0).
 * iOS: the SDK monitors the CMS geofences automatically, so with `cloudGeofences: false` their events are dropped by the plugin.
 * Android: an error thrown by a native method now reaches dart as a `PlatformException` with the exception type as the code, its message, and the stack trace as the details.
+* Document that a changed positioning mode or output filter is not applied to running positioning on Android (iOS applies it at once), and how to change them: remove all the listeners, configure, and subscribe again. Android logs a warning when it ignores such a change.
 * Rewrite the example app to exercise positioning, and fix the unit tests.
 * Re-applying unchanged options, or changing the output thresholds or positioning mode, no longer restarts native positioning (a restart cold-starts the SDK, which loses accuracy and fails the first wayfinding route). Android and iOS.
 

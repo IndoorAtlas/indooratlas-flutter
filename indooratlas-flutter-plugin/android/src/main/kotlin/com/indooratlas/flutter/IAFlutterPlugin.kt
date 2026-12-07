@@ -452,17 +452,22 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
     }
   }
 
-  // The values set in _locationRequest, to skip the calls that do not change them
+  // The values set in _locationRequest, to skip the calls that do not change them.
+  //
+  // The SDK reads the request when positioning starts. Changed values can not be applied to running
+  // positioning: requestLocationUpdates ignores a listener that is already registered, and the
+  // positioning service keeps the request of the first listener until all the listeners have been
+  // removed. Removing the listener to apply them would cold-start the SDK, which loses accuracy and
+  // makes e.g. the first wayfinding route fail. So on Android the values apply when positioning
+  // starts again (iOS applies them at once). See the README.
   private var _priority: Int? = null
   private var _smallestDisplacement: Float? = null
   private var _fastestIntervalMs: Long? = null
 
-  // Applies a changed _locationRequest to running positioning. Call on the main thread.
-  // Never stops positioning: removeLocationUpdates + requestLocationUpdates would cold-start the
-  // SDK, which loses accuracy and makes e.g. the first wayfinding route fail.
-  private fun updateRunningRequest() {
+  private fun warnNotApplied(setting: String) {
     if (_locationServiceRunning) {
-      _locationManager?.requestLocationUpdates(_locationRequest, this)
+      Log.w("IndoorAtlasFlutter", "$setting changed while positioning is running: not applied " +
+        "until positioning is started again (remove all the listeners first)")
     }
   }
 
@@ -477,7 +482,7 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
       if (prio == _priority) return@post
       _priority = prio
       _locationRequest.setPriority(prio)
-      updateRunningRequest()
+      warnNotApplied("positioningMode")
     }
   }
 
@@ -494,7 +499,7 @@ class IAFlutterEngine (context: Context, channel: MethodChannel): IALocationList
       _fastestIntervalMs = intervalMs
       _locationRequest.setSmallestDisplacement(displacement)
       _locationRequest.setFastestInterval(intervalMs)
-      updateRunningRequest()
+      warnNotApplied("output thresholds")
     }
   }
 

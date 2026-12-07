@@ -32,6 +32,34 @@ On iOS the minimum version is 15.0 (the Flutter 3.47 default). Add these usage d
 `NSLocationAlwaysUsageDescription`, `NSBluetoothAlwaysUsageDescription`, `NSBluetoothPeripheralUsageDescription`
 and `NSMotionUsageDescription`. The IndoorAtlas SDK warns about missing keys and positioning may be degraded.
 
+## Changing the positioning mode or the output filters
+
+Positioning runs while at least one listener is subscribed. The positioning mode and the output
+filters (`minChangeMeters`, `minIntervalSeconds`) of `IAConfiguration` are read when positioning
+starts. Changing them while positioning is running behaves differently on the two platforms:
+
+- iOS applies the new values at once, without restarting positioning.
+- Android does **not** apply them. The IndoorAtlas SDK keeps the request that positioning was
+  started with until all the listeners have been removed, so the new values apply only the next time
+  positioning starts. The plugin logs a warning (`IndoorAtlasFlutter`) when this happens.
+
+To change them on Android, stop positioning by removing all the listeners, configure, and subscribe
+again:
+
+```dart
+// 1. remove every listener (unsubscribe the IAListeners, or set enabled: false / dispose the
+//    IndoorAtlasListener widgets), which stops positioning
+// 2. change the options while no listener exists
+IndoorAtlas.configure(
+  config.copyWith(positioningMode: IAPositioningMode.lowPower, minIntervalSeconds: 5),
+);
+// 3. subscribe the listeners again: the settings are sent before positioning starts
+```
+
+This works on both platforms. Positioning is cold-started when it starts again, so the accuracy is
+lower for a while and wayfinding has to be requested again. The floor lock and the indoor lock are
+not affected, they are applied at once on both platforms.
+
 ## Geofences
 
 Geofence enter/exit events are delivered as an `IAGeofenceEvent` (the transition and the
@@ -67,13 +95,3 @@ IndoorAtlasListener(
   onGeofence: (event) => print('${event.transition.name} ${event.geofences.map((g) => g.name)}'),
 );
 ```
-
-This project is a starting point for a Flutter
-[plug-in package](https://flutter.dev/developing-packages/),
-a specialized package that includes platform-specific implementation code for
-Android and/or iOS.
-
-For help getting started with Flutter, view our
-[online documentation](https://flutter.dev/docs), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
-

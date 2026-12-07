@@ -12,11 +12,10 @@ enum Verdict { pass, fail, inconclusive }
 
 // Each check has its own button, and runs in its own positioning session
 enum Check {
-  traceId('Trace id over a restart'),
   firstRoute('First wayfinding route after start'),
   listeners('Listeners and wayfinding'),
-  thresholds('Output thresholds'),
-  positioningMode('Positioning mode'),
+  thresholds('Output thresholds, set at start'),
+  positioningMode('Positioning mode, set at start'),
   floorLock('Floor lock');
 
   const Check(this.title);
@@ -64,9 +63,11 @@ class _Cancelled implements Exception {}
 // positioning and stops it, so that the native log of each check is separate.
 //
 // Restarting native positioning cold-starts the SDK. It could be detected by the trace id, if the
-// SDK renewed it for every positioning session. The trace id check finds out whether it does on
-// this platform: if it does not, the "not restarted" results of the other checks can't prove
-// anything and are reported as inconclusive.
+// SDK renewed it for every positioning session. The first route check finds out whether it does
+// on this platform: if it does not, the "not restarted" results of the other checks can't prove
+// anything from the trace id, and they rely on the native evidence or are reported as
+// inconclusive. On iOS the trace id is the one of the latest location, and on Android it
+// belongs to the native location manager and changes only when initialize creates it again.
 class PositioningChecks {
   PositioningChecks({required this.apiKey, required this.log});
 
@@ -83,8 +84,8 @@ class PositioningChecks {
   int _statuses = 0;
   IAFloorplan? _floorplan;
   late IAWayfindingRequest _request;
-  // whether a restart shows in the trace id, found out by the trace id check or the first route
-  // check, and kept for the checks that run later
+  // whether a restart shows in the trace id, found out by the first route check and kept for the
+  // checks that run later
   static bool _detectorWorks = false;
 
   late final _listener = IACallbackListener(
@@ -205,7 +206,7 @@ class PositioningChecks {
       return CheckResult(
         name,
         Verdict.inconclusive,
-        'a restart can not be told from here (the trace id does not tell it, or the trace id '
+        'a restart can not be told from here (the trace id does not tell it, or the first route '
         'check has not been run), look at the native log. $details',
       );
     }
@@ -240,7 +241,6 @@ class PositioningChecks {
 
       final start = DateTime.now();
       final result = await switch (check) {
-        Check.traceId => _traceIdOverRestart(),
         Check.firstRoute => _firstRoute(),
         Check.listeners => _noRestartOnListenersAndWayfinding(),
         Check.thresholds => _thresholds(),
@@ -255,64 +255,6 @@ class PositioningChecks {
       IndoorAtlas.configure(base);
       IndoorAtlas.unsubscribe(_listener);
     }
-  }
-
-  // Reads the trace id after each of [count] locations
-  Future<List<String?>> _traceIds(int count) async {
-    final ids = <String?>[];
-    for (var i = 0; i < count; i++) {
-      await _waitLocations(1);
-      // the trace id is refreshed after the native side calls
-      await _sleep(const Duration(milliseconds: 300));
-      ids.add(IndoorAtlas.traceId);
-      log('trace id after location ${_locations.length}: ${ids.last}');
-    }
-    return ids;
-  }
-
-  // For finding out what the trace id tells: stops positioning, starts it again, and compares
-  // the trace ids of the locations before and after. The first part of the id (before the
-  // first dot) is the one that could identify a positioning session.
-  Future<CheckResult> _traceIdOverRestart() async {
-    const name = 'The trace id over a restart of positioning';
-    final before = await _traceIds(4);
-
-    IndoorAtlas.unsubscribe(_listener);
-    log('positioning stopped');
-    await _sleep(const Duration(seconds: 5));
-    log('trace id while stopped: ${IndoorAtlas.traceId}');
-    IndoorAtlas.subscribe(_listener);
-    log('positioning started');
-    final after = await _traceIds(4);
-
-    String? session(String? id) => id?.split('.').first;
-    final sessionsBefore = before.map(session).toSet();
-    final sessionsAfter = after.map(session).toSet();
-    final fullBefore = before.toSet().length;
-    final fullAfter = after.toSet().length;
-    final details =
-        'Before: ${before.length} locations, ${sessionsBefore.length} distinct first part(s), '
-        '$fullBefore distinct full id(s). After: ${after.length} locations, '
-        '${sessionsAfter.length} distinct first part(s), $fullAfter distinct full id(s). '
-        'First part before: ${sessionsBefore.join(', ')}; after: ${sessionsAfter.join(', ')}.';
-    final sessionChanged =
-        sessionsBefore.length == 1 &&
-        sessionsAfter.length == 1 &&
-        !sessionsBefore.containsAll(sessionsAfter);
-    _detectorWorks = sessionChanged;
-    if (sessionChanged) {
-      return CheckResult(
-        name,
-        Verdict.pass,
-        'The first part of the trace id is stable during positioning and changes in a restart. '
-        '$details',
-      );
-    }
-    return CheckResult(
-      name,
-      Verdict.inconclusive,
-      'For information, the trace id does not tell a restart. $details',
-    );
   }
 
   // The wayfinding destination is a fixed point of the test venue.
@@ -457,148 +399,130 @@ class PositioningChecks {
       name,
       problems.isEmpty ? null : problems.join('; '),
       'Subscribing and leaving a listener, starting and stopping wayfinding.',
-      nativeEvidence: defaultTargetPlatform == TargetPlatform.iOS
-          ? 'The trace id does not tell a restart on iOS, but the iOS plugin does not call '
-                'startUpdatingLocation or stopUpdatingLocation for these (a running positioning '
-                'is not started again), and the native log shows no restart.'
-          : null,
+      nativeEvidence: switch (defaultTargetPlatform) {
+        TargetPlatform.iOS =>
+          'The trace id does not tell a restart on iOS, but the iOS plugin does not call '
+              'startUpdatingLocation or stopUpdatingLocation for these (a running positioning '
+              'is not started again), and the native log shows no restart.',
+        TargetPlatform.android =>
+          'The trace id does not tell a restart on Android (it belongs to the native location '
+              'manager, which only initialize creates again), but the Android plugin starts and '
+              'stops location updates only in startPositioning and stopPositioning, which are '
+              'not called for these (the wayfinding calls use other SDK methods), and the native '
+              'log shows no restart.',
+        _ => null,
+      },
     );
+  }
+
+  // The documented way to change the positioning mode or the output filters, the same on Android
+  // and iOS: remove all the listeners, which stops positioning, configure, and subscribe again.
+  // Android does not apply such a change while positioning runs, see the README.
+  Future<void> _restartWith(String what, IAConfiguration options) async {
+    log('removing all the listeners: positioning stops');
+    IndoorAtlas.unsubscribe(_listener);
+    await _sleep(const Duration(seconds: 2));
+    _configure(what, options);
+    log('subscribing again: positioning starts with the new settings');
+    IndoorAtlas.subscribe(_listener);
   }
 
   // The time filter is observable: the interval of the locations follows it.
   Future<CheckResult> _thresholds() async {
-    const name = 'Changed output thresholds apply while positioning runs';
-    _configure(
+    const name = 'Output thresholds are applied when positioning starts';
+    await _restartWith(
       'minChangeMeters 0, minIntervalSeconds 2',
       base.copyWith(minChangeMeters: 0, minIntervalSeconds: 2),
     );
-    await _waitLocations(2);
-    if (!await _waitLocations(4, timeout: const Duration(seconds: 60))) {
+    // the first locations after a start are slower: measure the ones after them
+    if (!await _waitLocations(5, timeout: const Duration(seconds: 120))) {
       return const CheckResult(name, Verdict.fail, 'No locations.');
     }
     final before = _averageInterval(3);
     log('interval with a 2 s filter: ${before.toStringAsFixed(1)} s');
 
-    final trace = IndoorAtlas.traceId;
-    final statuses = _statuses;
-    _configure(
+    await _restartWith(
       'minChangeMeters 0, minIntervalSeconds 6',
       base.copyWith(minChangeMeters: 0, minIntervalSeconds: 6),
     );
-    // the first locations after the change may still follow the old filter
-    await _waitLocations(2, timeout: const Duration(seconds: 60));
-    if (!await _waitLocations(3, timeout: const Duration(seconds: 90))) {
+    if (!await _waitLocations(5, timeout: const Duration(seconds: 180))) {
       return const CheckResult(
         name,
         Verdict.fail,
         'No locations after the change.',
       );
     }
-    final after = _averageInterval(2);
+    final after = _averageInterval(3);
     log('interval with a 6 s filter: ${after.toStringAsFixed(1)} s');
-    final problem = await _restartProblem(trace, statuses, locations: 0);
-
-    _configure('the default thresholds', base);
-    await _waitLocations(2);
 
     final details =
         'The interval of the locations was ${before.toStringAsFixed(1)} s with a 2 s '
-        'filter, and ${after.toStringAsFixed(1)} s after changing it to 6 s.';
+        'filter, and ${after.toStringAsFixed(1)} s after positioning was restarted with a 6 s '
+        'filter.';
     if (after < before * 1.8) {
       return CheckResult(
         name,
         Verdict.fail,
-        'The new filter was not applied to running positioning. $details Restart positioning '
-        'when a threshold changes, only then.',
+        'The new filter was not applied after restarting positioning. $details',
       );
     }
-    return _notRestarted(
-      name,
-      problem,
-      details,
-      nativeEvidence: defaultTargetPlatform == TargetPlatform.iOS
-          ? 'The trace id does not tell a restart on iOS, but the iOS plugin only sets '
-                'distanceFilter and timeFilter and never stops positioning, and the native log '
-                'shows no restart.'
-          : null,
-    );
+    return CheckResult(name, Verdict.pass, details);
   }
 
-  // Low power gives a larger estimate radius: the mode was applied if the accuracy of the
-  // locations right after the change is more than [_modeAccuracyChange] m larger than during 10 s
-  // of the normal mode. Also checks that the change does not restart positioning.
+  // Low power gives a larger estimate radius. Positioning is restarted in the normal mode and in
+  // low power, and the radius of the locations after each start is compared, so that the cold
+  // start itself is not taken as the effect of the mode.
   static const _modeAccuracyChange = 3.0;
 
-  Future<CheckResult> _positioningMode() async {
-    const name =
-        'A changed positioning mode applies and does not restart positioning';
-    await _waitLocations(1);
-    final firstBefore = _locations.length;
-    await _sleep(const Duration(seconds: 10));
-    final before = _locations
-        .sublist(firstBefore)
+  // The mean estimate radius of the locations after a start with [options]. The first locations
+  // after a start are skipped.
+  Future<double?> _accuracyAfterStart(
+    String what,
+    IAConfiguration options,
+  ) async {
+    await _restartWith(what, options);
+    if (!await _waitLocations(6, timeout: const Duration(seconds: 120))) {
+      return null;
+    }
+    final window = _locations
+        .sublist(_locations.length - 4)
         .map((l) => l.accuracy)
         .toList();
-    if (before.isEmpty) {
-      return const CheckResult(name, Verdict.fail, 'No locations in 10 s.');
-    }
-    final accuracyBefore = before.reduce((a, b) => a + b) / before.length;
+    final mean = window.reduce((a, b) => a + b) / window.length;
     log(
-      'accuracy in the normal mode: mean ${accuracyBefore.toStringAsFixed(1)} m '
-      'of ${before.length} locations',
+      'estimate radius, $what: mean ${mean.toStringAsFixed(1)} m of ${window.length} locations',
     );
+    return mean;
+  }
 
-    final trace = IndoorAtlas.traceId;
-    final statuses = _statuses;
-    final firstAfter = _locations.length;
-    _configure(
+  Future<CheckResult> _positioningMode() async {
+    const name = 'Positioning mode is applied when positioning starts';
+    final normal = await _accuracyAfterStart('normal mode', base);
+    final lowPower = await _accuracyAfterStart(
       'positioning mode low power',
       base.copyWith(positioningMode: IAPositioningMode.lowPower),
     );
-    // the locations right after the change
-    if (!await _waitLocations(3)) {
+    if (normal == null || lowPower == null) {
       return const CheckResult(
         name,
         Verdict.fail,
-        'No locations after the change.',
+        'No locations after starting positioning.',
       );
     }
-    final after = _locations
-        .sublist(firstAfter)
-        .take(3)
-        .map((l) => l.accuracy)
-        .toList();
-    final accuracyAfter = after.reduce((a, b) => a > b ? a : b);
-    final problem = await _restartProblem(trace, statuses, locations: 0);
-    log(
-      'accuracy right after the change: max ${accuracyAfter.toStringAsFixed(1)} m of '
-      '${after.length} locations',
-    );
-    _configure('positioning mode high accuracy', base);
-    await _waitLocations(3);
-
-    final increase = accuracyAfter - accuracyBefore;
+    final increase = lowPower - normal;
     final details =
-        'The estimate radius was ${accuracyBefore.toStringAsFixed(1)} m in the normal mode, and '
-        '${accuracyAfter.toStringAsFixed(1)} m right after changing to low power '
+        'The mean estimate radius was ${normal.toStringAsFixed(1)} m after starting in the normal '
+        'mode, and ${lowPower.toStringAsFixed(1)} m after starting in low power '
         '(${increase >= 0 ? '+' : ''}${increase.toStringAsFixed(1)} m).';
     if (increase <= _modeAccuracyChange) {
       return CheckResult(
         name,
         Verdict.fail,
         'The mode does not seem to be applied: the radius did not grow by more than '
-        '${_modeAccuracyChange.toStringAsFixed(0)} m. $details'
-        '${problem == null ? '' : ' Positioning restarted: $problem.'}',
+        '${_modeAccuracyChange.toStringAsFixed(0)} m. $details',
       );
     }
-    return _notRestarted(
-      name,
-      problem,
-      details,
-      nativeEvidence: defaultTargetPlatform == TargetPlatform.iOS
-          ? 'The trace id does not tell a restart on iOS, but the native log shows no restart.'
-          : null,
-    );
+    return CheckResult(name, Verdict.pass, details);
   }
 
   Future<CheckResult> _floorLock() async {
@@ -649,11 +573,18 @@ class PositioningChecks {
       name,
       problem,
       details,
-      nativeEvidence: defaultTargetPlatform == TargetPlatform.iOS
-          ? 'The trace id does not tell a restart on iOS, but the iOS plugin only calls '
-                'lockFloor and unlockFloor and never stops positioning, and the native log shows '
-                'no restart.'
-          : null,
+      nativeEvidence: switch (defaultTargetPlatform) {
+        TargetPlatform.iOS =>
+          'The trace id does not tell a restart on iOS, but the iOS plugin only calls '
+              'lockFloor and unlockFloor and never stops positioning, and the native log shows '
+              'no restart.',
+        TargetPlatform.android =>
+          'The trace id does not tell a restart on Android (it belongs to the native location '
+              'manager, which only initialize creates again), but the Android plugin only calls '
+              'lockFloor and unlockFloor on the manager and never touches the location updates '
+              'for these, and the native log shows no restart.',
+        _ => null,
+      },
     );
   }
 }

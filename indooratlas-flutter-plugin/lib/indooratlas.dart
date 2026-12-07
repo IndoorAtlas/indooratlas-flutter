@@ -316,6 +316,10 @@ enum IAPositioningMode {
 class IAConfiguration {
   final String apiKey;
   final String endpoint;
+  // The positioning mode and the output thresholds (minChangeMeters, minIntervalSeconds) are applied
+  // when positioning starts. If they are changed while positioning is running, iOS applies them at
+  // once, but Android does not: it keeps the old values until positioning is started again. See
+  // "Changing the positioning mode or the output filters" in the README.
   final double minChangeMeters;
   final double minIntervalSeconds;
   final IAPositioningMode positioningMode;
@@ -635,8 +639,11 @@ class IndoorAtlas {
       }
       _resetState();
     } else {
-      // Changing these does not restart positioning: the native side applies a changed request
-      // to running positioning.
+      // Sending these does not restart positioning. A changed value is applied to running
+      // positioning by iOS only. On Android it is stored and applies the next time positioning
+      // starts, because the SDK ignores a changed request while positioning runs, and the native
+      // side logs a warning. See "Changing the positioning mode or the output filters" in the
+      // README.
       if (changed((o) => o.minChangeMeters) ||
           changed((o) => o.minIntervalSeconds)) {
         _debug('output thresholds changed');
